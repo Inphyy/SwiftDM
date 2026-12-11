@@ -1,0 +1,7 @@
+set(swiftdm_package_config "${CPACK_SWIFTDM_CONFIGURED_BUILD_TYPE}")
+if(NOT swiftdm_package_config)
+    set(swiftdm_package_config "${CPACK_BUILD_CONFIG}")
+endif()
+if(NOT swiftdm_package_config STREQUAL "Release")
+    message(FATAL_ERROR "Select the Release configuration to package SwiftDM.")
+endif()

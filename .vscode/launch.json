@@ -1,0 +1,17 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "SwiftDM (macOS Debug)",
+            "type": "lldb",
+            "request": "launch",
+            "program": null,
+            "cwd": "${workspaceFolder}",
+            "terminal": "console",
+            "osx": {
+                "program": "${workspaceFolder}/build/mac-debug/bin/Debug/SwiftDM.app/Contents/MacOS/SwiftDM",
+                "preLaunchTask": "SwiftDM: Build macOS Debug"
+            }
+        }
+    ]
+}
