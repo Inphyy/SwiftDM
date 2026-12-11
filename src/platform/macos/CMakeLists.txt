@@ -25,8 +25,13 @@ file(GLOB_RECURSE swiftdm_app_sources LIST_DIRECTORIES false CONFIGURE_DEPENDS
 )
 set(swiftdm_app_icon "${PROJECT_SOURCE_DIR}/res/app/SwiftDM.icns")
 get_filename_component(swiftdm_app_icon_name "${swiftdm_app_icon}" NAME)
-set_source_files_properties("${swiftdm_app_icon}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
-add_executable(SwiftDM MACOSX_BUNDLE ${swiftdm_app_sources} "${swiftdm_app_icon}")
+set(swiftdm_app_resources
+    "${swiftdm_app_icon}"
+    "${PROJECT_SOURCE_DIR}/res/app/SwiftDMStatus.png"
+    "${PROJECT_SOURCE_DIR}/res/app/SwiftDMStatus@2x.png"
+)
+set_source_files_properties(${swiftdm_app_resources} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+add_executable(SwiftDM MACOSX_BUNDLE ${swiftdm_app_sources} ${swiftdm_app_resources})
 target_link_libraries(SwiftDM PRIVATE SwiftDMMacTransfer "${SWIFTDM_APPKIT}" "${SWIFTDM_SERVICE_MANAGEMENT}")
 
 set(swiftdm_objcxx_sources ${swiftdm_transfer_sources} ${swiftdm_app_sources})
@@ -43,7 +48,7 @@ set_target_properties(SwiftDM PROPERTIES
     MACOSX_BUNDLE_BUNDLE_NAME "Swift Download Manager"
     MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
-    LINK_DEPENDS "${swiftdm_app_icon}"
+    LINK_DEPENDS "${swiftdm_app_resources}"
     XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER com.github.inphyy.swiftdm
 )
 

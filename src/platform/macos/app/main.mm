@@ -5,7 +5,7 @@
 int main() {
     @autoreleasepool {
         NSApplication* application = NSApplication.sharedApplication;
-        [application setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [application setActivationPolicy:NSApplicationActivationPolicyAccessory];
         __attribute__((objc_precise_lifetime)) SDMAppController* controller = [[SDMAppController alloc] init];
         application.delegate = controller;
         [application run];

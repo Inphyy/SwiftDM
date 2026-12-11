@@ -40,13 +40,17 @@ ctest --test-dir build/mac-debug -C Debug --output-on-failure
 open build/mac-debug/bin/Debug/SwiftDM.app
 ```
 
-Press ⌘N, enter a link, and start the download. The app uses the default download
-directory in Settings and adds a number to the filename when the destination is
-already in use. Settings also offers single, fixed, and adaptive download modes,
-a per-file connection limit, global and default per-task bandwidth limits, and
-HTTP CONNECT or SOCKS5 proxy settings.
-The Download menu can override a task's limit or replace a paused or failed
-task's URL. A new URL can reuse old bytes on the same origin when the response
+Click the Swift Download Manager icon on the right side of the macOS menu bar
+to bring the main window to the front. Use its toolbar to add downloads, open
+Settings, or quit. Closing the main window keeps downloads running.
+
+Press ⌘N in the main window, enter a link, and start the download. The app uses
+the default download directory in Settings and adds a number to the filename
+when the destination is already in use. Settings also offers single, fixed, and
+adaptive download modes, a per-file connection limit, global and default
+per-task bandwidth limits, and HTTP CONNECT or SOCKS5 proxy settings.
+Right-click a task to override its limit or replace a paused or failed task's
+URL. A new URL can reuse old bytes on the same origin when the response
 validator matches and an expected SHA-256 can verify the final file.
 
 The adaptive scheduler uses a range probe, then assigns non-overlapping file

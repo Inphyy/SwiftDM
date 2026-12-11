@@ -94,18 +94,42 @@ using swiftdm::DownloadState;
 
 @end
 
+@interface SDMDownloadTableView : NSTableView
+@end
+
+@implementation SDMDownloadTableView
+
+- (NSMenu*)menuForEvent:(NSEvent*)event {
+    const NSInteger row = [self rowAtPoint:[self convertPoint:event.locationInWindow fromView:nil]];
+    if (row < 0) return nil;
+    [self selectRowIndexes:[NSIndexSet indexSetWithIndex:static_cast<NSUInteger>(row)] byExtendingSelection:NO];
+    return self.menu;
+}
+
+@end
+
 typedef NS_ENUM(NSInteger, SDMFilter) {
     SDMFilterAll,
     SDMFilterIncomplete,
     SDMFilterComplete,
 };
 
+struct SDMMenuCommand {
+    NSString* __unsafe_unretained title;
+    SEL action;
+    NSString* __unsafe_unretained key = @"";
+    bool usesResponderChain = false;
+};
+
 @interface SDMAppController () <NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate,
                               NSUserInterfaceValidations, NSTextFieldDelegate>
 
 - (NSString*)applicationDisplayName;
-- (void)createMainMenu;
+- (void)appendCommands:(const SDMMenuCommand*)commands count:(NSUInteger)count toMenu:(NSMenu*)menu;
+- (void)createStatusItem;
+- (void)createShortcutMenu;
 - (void)createWindow;
+- (void)showMainWindow:(id)sender;
 - (NSView*)createToolbar;
 - (NSButton*)toolbarButton:(NSString*)title symbol:(NSString*)symbol action:(SEL)action hint:(NSString*)hint;
 - (NSView*)createSidebar;
@@ -144,6 +168,7 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
 
 @implementation SDMAppController {
     NSWindow* _window;
+    NSStatusItem* _statusItem;
     NSTableView* _table;
     NSTextField* _status;
     NSTextField* _totalSpeed;
@@ -166,40 +191,43 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
     return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"Swift Download Manager";
 }
 
-- (void)createMainMenu {
+- (void)appendCommands:(const SDMMenuCommand*)commands count:(NSUInteger)count toMenu:(NSMenu*)menu {
+    for (NSUInteger index = 0; index < count; ++index) {
+        const auto& command = commands[index];
+        NSMenuItem* item = [menu addItemWithTitle:command.title action:command.action keyEquivalent:command.key];
+        if (!command.usesResponderChain) item.target = self;
+    }
+}
+
+- (void)createStatusItem {
+    _statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    NSStatusBarButton* button = _statusItem.button;
+    button.image = [NSImage imageNamed:@"SwiftDMStatus"];
+    button.target = self;
+    button.action = @selector(showMainWindow:);
+    NSString* label = [@"打开 " stringByAppendingString:[self applicationDisplayName]];
+    button.toolTip = label;
+    [button setAccessibilityLabel:label];
+}
+
+- (void)createShortcutMenu {
+    // Accessory apps still use the main menu to dispatch keyboard equivalents.
     NSString* name = [self applicationDisplayName];
+    NSMenu* shortcuts = [[NSMenu alloc] initWithTitle:name];
+    const SDMMenuCommand commands[] = {
+        {@"新建下载…", @selector(newDownload:), @"n"},
+        {@"设置…", @selector(showSettings:), @","},
+        {@"完全退出", @selector(quit:), @"q"},
+        {@"隐藏", @selector(hide:), @"h", true},
+        {@"关闭窗口", @selector(performClose:), @"w", true},
+        {@"剪切", @selector(cut:), @"x", true},
+        {@"复制", @selector(copy:), @"c", true},
+        {@"粘贴", @selector(paste:), @"v", true},
+        {@"全选", @selector(selectAll:), @"a", true},
+    };
+    [self appendCommands:commands count:std::size(commands) toMenu:shortcuts];
     NSMenu* main = [[NSMenu alloc] init];
-    NSMenu* app = [[NSMenu alloc] initWithTitle:name];
-    [main addItemWithTitle:name action:nil keyEquivalent:@""].submenu = app;
-    [app addItemWithTitle:[@"关于 " stringByAppendingString:name]
-                   action:@selector(showAbout:) keyEquivalent:@""].target = self;
-    [app addItemWithTitle:@"设置…" action:@selector(showSettings:) keyEquivalent:@","].target = self;
-    [app addItem:NSMenuItem.separatorItem];
-    [app addItemWithTitle:[@"隐藏 " stringByAppendingString:name] action:@selector(hide:) keyEquivalent:@"h"];
-    [app addItemWithTitle:[@"完全退出 " stringByAppendingString:name]
-                   action:@selector(quit:) keyEquivalent:@"q"].target = self;
-
-    NSMenu* downloads = [[NSMenu alloc] initWithTitle:@"下载"];
-    [main addItemWithTitle:downloads.title action:nil keyEquivalent:@""].submenu = downloads;
-    [downloads addItemWithTitle:@"新建下载…" action:@selector(newDownload:) keyEquivalent:@"n"].target = self;
-    [downloads addItemWithTitle:@"暂停" action:@selector(pauseDownload:) keyEquivalent:@""].target = self;
-    [downloads addItemWithTitle:@"继续或重试" action:@selector(resumeDownload:) keyEquivalent:@""].target = self;
-    [downloads addItemWithTitle:@"取消…" action:@selector(cancelDownload:) keyEquivalent:@""].target = self;
-    [downloads addItemWithTitle:@"更新下载链接…" action:@selector(replaceDownloadURL:) keyEquivalent:@""].target = self;
-    [downloads addItemWithTitle:@"单任务限速…" action:@selector(setDownloadLimit:) keyEquivalent:@""].target = self;
-    [downloads addItem:NSMenuItem.separatorItem];
-    [downloads addItemWithTitle:@"打开文件" action:@selector(openFile:) keyEquivalent:@""].target = self;
-    [downloads addItemWithTitle:@"打开目录" action:@selector(showInFinder:) keyEquivalent:@""].target = self;
-    [downloads addItemWithTitle:@"移除记录…" action:@selector(removeRecord:) keyEquivalent:@""].target = self;
-    [downloads addItem:NSMenuItem.separatorItem];
-    [downloads addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
-
-    NSMenu* edit = [[NSMenu alloc] initWithTitle:@"编辑"];
-    [main addItemWithTitle:edit.title action:nil keyEquivalent:@""].submenu = edit;
-    [edit addItemWithTitle:@"剪切" action:@selector(cut:) keyEquivalent:@"x"];
-    [edit addItemWithTitle:@"复制" action:@selector(copy:) keyEquivalent:@"c"];
-    [edit addItemWithTitle:@"粘贴" action:@selector(paste:) keyEquivalent:@"v"];
-    [edit addItemWithTitle:@"全选" action:@selector(selectAll:) keyEquivalent:@"a"];
+    [main addItemWithTitle:name action:nil keyEquivalent:@""].submenu = shortcuts;
     NSApp.mainMenu = main;
 }
 
@@ -276,6 +304,20 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
         [_totalSpeed.centerYAnchor constraintEqualToAnchor:_status.centerYAnchor],
         [_totalSpeed.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
     ]];
+}
+
+- (void)showMainWindow:(id)sender {
+    if (!_window) return;
+    if (NSApp.hidden) [NSApp unhideWithoutActivation];
+    if (_window.miniaturized) [_window deminiaturize:sender];
+    [_window makeKeyAndOrderFront:sender];
+    if (!NSApp.active) {
+        if (@available(macOS 14.0, *)) {
+            [NSApp activate];
+        } else {
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+    }
 }
 
 - (NSView*)createToolbar {
@@ -391,7 +433,7 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
     scroll.hasVerticalScroller = YES;
     scroll.hasHorizontalScroller = YES;
     scroll.autohidesScrollers = YES;
-    _table = [[NSTableView alloc] init];
+    _table = [[SDMDownloadTableView alloc] init];
     _table.delegate = self;
     _table.dataSource = self;
     _table.target = self;
@@ -401,6 +443,14 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
     _table.columnAutoresizingStyle = NSTableViewFirstColumnOnlyAutoresizingStyle;
     _table.rowHeight = 31;
     [_table setAccessibilityLabel:@"下载任务"];
+    NSMenu* menu = [[NSMenu alloc] init];
+    const SDMMenuCommand commands[] = {
+        {@"打开文件", @selector(openFile:)},
+        {@"更新下载链接…", @selector(replaceDownloadURL:)},
+        {@"单任务限速…", @selector(setDownloadLimit:)},
+    };
+    [self appendCommands:commands count:std::size(commands) toMenu:menu];
+    _table.menu = menu;
     NSArray<NSString*>* titles = @[ @"文件名", @"大小", @"进度", @"状态", @"速度", @"剩余时间", @"最后尝试" ];
     const std::array<CGFloat, 7> widths = {245, 78, 112, 90, 92, 83, 124};
     for (NSUInteger index = 0; index < titles.count; ++index) {
@@ -517,7 +567,7 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
     if (_window.attachedSheet || _waitingToQuit) {
         return;
     }
-    [_window makeKeyAndOrderFront:nil];
+    [self showMainWindow:nil];
     NSAlert* alert = [[NSAlert alloc] init];
     alert.messageText = @"新建下载";
     _continueButton = [alert addButtonWithTitle:@"开始下载"];
@@ -658,6 +708,7 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
 
 - (void)showSettings:(id)sender {
     if (_window.attachedSheet || _waitingToQuit) return;
+    [self showMainWindow:sender];
     _settingsPanel = [[SDMDownloadSettingsPanel alloc] initWithQueue:_queue];
     [_settingsPanel presentForWindow:_window];
 }
@@ -824,8 +875,9 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
     _attemptFormatter = [[NSDateFormatter alloc] init];
     _attemptFormatter.dateStyle = NSDateFormatterShortStyle;
     _attemptFormatter.timeStyle = NSDateFormatterShortStyle;
-    [self createMainMenu];
     [self createWindow];
+    [self createStatusItem];
+    [self createShortcutMenu];
     __weak SDMAppController* controller = self;
     _queue.observer = ^(SDMDownloadItem* item, BOOL reload) {
       [controller queueChanged:item reload:reload];
@@ -842,9 +894,8 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication*)application hasVisibleWindows:(BOOL)hasVisibleWindows {
-    [_window makeKeyAndOrderFront:nil];
-    [self reloadRowsSelecting:[self selectedItem]];
-    return YES;
+    [self showMainWindow:nil];
+    return NO;
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)application {
@@ -860,7 +911,7 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
     }
 
     _waitingToQuit = YES;
-    [_window makeKeyAndOrderFront:nil];
+    [self showMainWindow:nil];
     NSAlert* alert = [[NSAlert alloc] init];
     alert.messageText = @"暂停下载并完全退出？";
     alert.informativeText = @"重新打开应用后，可以从列表继续。服务器支持安全续传时，会接着已保存的进度下载。";
