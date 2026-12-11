@@ -1,0 +1,9 @@
+---
+# 根目录的 .clang-tidy 配置 - 禁用所有检查
+# 只有 Classes 目录下会启用特定的检查
+
+Checks: "-*"
+WarningsAsErrors: ""
+HeaderFilterRegex: ""
+FormatStyle: none
+---
