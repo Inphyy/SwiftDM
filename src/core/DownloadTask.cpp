@@ -4,24 +4,25 @@
 
 namespace swiftdm {
 
-DownloadTask::Generation DownloadTask::start() {
+DownloadTask::Generation DownloadTask::start(std::uint64_t received) {
     ++generation_;
     state_ = DownloadState::Connecting;
-    received_ = 0;
+    received_ = received;
     total_.reset();
     sampleTime_ = {};
     lastWrite_ = {};
-    sampleBytes_ = 0;
+    sampleBytes_ = received;
     bytesPerSecond_ = 0;
     return generation_;
 }
 
 bool DownloadTask::isActive(Generation generation) const {
-    return generation == generation_ && (state_ == DownloadState::Connecting || state_ == DownloadState::Downloading);
+    return generation == generation_ && (state_ == DownloadState::Connecting || state_ == DownloadState::Downloading ||
+                                          state_ == DownloadState::Verifying);
 }
 
 bool DownloadTask::acceptResponse(Generation generation, std::optional<std::uint64_t> total, Clock::time_point now) {
-    if (generation != generation_ || state_ != DownloadState::Connecting) {
+    if (generation != generation_ || state_ != DownloadState::Connecting || (total && *total < received_)) {
         return false;
     }
     total_ = total;
@@ -57,7 +58,16 @@ bool DownloadTask::recordWrite(Generation generation, std::uint64_t bytes, Clock
 }
 
 bool DownloadTask::canComplete(Generation generation) const {
-    return generation == generation_ && state_ == DownloadState::Downloading && (!total_ || received_ == *total_);
+    return generation == generation_ && (state_ == DownloadState::Downloading || state_ == DownloadState::Verifying) &&
+           (!total_ || received_ == *total_);
+}
+
+bool DownloadTask::beginVerification(Generation generation) {
+    if (state_ != DownloadState::Downloading || !canComplete(generation)) {
+        return false;
+    }
+    state_ = DownloadState::Verifying;
+    return true;
 }
 
 bool DownloadTask::complete(Generation generation) {
@@ -82,6 +92,14 @@ bool DownloadTask::cancel(Generation generation) {
         return false;
     }
     state_ = DownloadState::Cancelled;
+    return true;
+}
+
+bool DownloadTask::pause(Generation generation) {
+    if (!isActive(generation) || state_ == DownloadState::Verifying) {
+        return false;
+    }
+    state_ = DownloadState::Paused;
     return true;
 }
 

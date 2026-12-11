@@ -3,9 +3,10 @@
 SwiftDM (Swift Download Manager) is a lightweight, open-source download manager
 designed for fast downloads and low resource use, even on older computers.
 
-**Status:** Early macOS development. The app can download one HTTP or HTTPS
-link at a time, show progress and speed, cancel the download, and reveal a
-completed file in Finder.
+**Status:** Early macOS development. The app queues parallel HTTP and HTTPS
+downloads, keeps download history across launches, and shows live progress and
+speed. It can pause, resume, cancel, and retry tasks, verify an optional SHA-256
+checksum, and reveal completed files in Finder.
 
 ## Design goals
 
@@ -17,7 +18,7 @@ completed file in Finder.
 ## Roadmap
 
 - [x] macOS app with HTTP and HTTPS downloads, progress, cancellation, and DMG packaging
-- [ ] Download queue, pause and resume, and recovery after a restart
+- [x] Download queue, pause and resume, and recovery after a restart
 - [ ] Adaptive segmentation and bandwidth limits
 - [ ] Windows and Linux versions built on the same download engine
 - [ ] Optional browser extensions and media downloads
@@ -39,8 +40,11 @@ ctest --test-dir build/mac-debug -C Debug --output-on-failure
 open build/mac-debug/bin/Debug/SwiftDM.app
 ```
 
-Press ⌘N to enter a link, then choose where to save it. For source-level
-debugging, quit the running app and use the executable inside the Debug bundle:
+Press ⌘N to enter a link, then choose where to save it. Settings controls the
+default save folder, the number of simultaneous downloads, and automatic retries.
+If the server changes the file or lacks a strong ETag, continuing starts from
+the beginning. For source-level debugging, quit the running app and use the
+executable inside the Debug bundle:
 
 ```sh
 lldb build/mac-debug/bin/Debug/SwiftDM.app/Contents/MacOS/SwiftDM

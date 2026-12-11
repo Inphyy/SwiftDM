@@ -6,7 +6,9 @@
 
 namespace swiftdm {
 
-enum class DownloadState { Ready, Connecting, Downloading, Completed, Failed, Cancelled };
+enum class DownloadState {
+    Ready, Connecting, Downloading, Completed, Failed, Cancelled, Queued, Paused, RetryWaiting, Verifying
+};
 
 struct DownloadProgress {
     DownloadState state;
@@ -21,15 +23,17 @@ public:
     using Clock = std::chrono::steady_clock;
     using Generation = std::uint64_t;
 
-    Generation start();
+    Generation start(std::uint64_t received = 0);
     bool isActive(Generation generation) const;
     bool acceptResponse(Generation generation, std::optional<std::uint64_t> total, Clock::time_point now);
     bool canWrite(Generation generation, std::uint64_t bytes) const;
     bool recordWrite(Generation generation, std::uint64_t bytes, Clock::time_point now);
     bool canComplete(Generation generation) const;
+    bool beginVerification(Generation generation);
     bool complete(Generation generation);
     bool fail(Generation generation);
     bool cancel(Generation generation);
+    bool pause(Generation generation);
     DownloadProgress progress(Clock::time_point now) const;
 
 private:

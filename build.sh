@@ -3,11 +3,12 @@ set -eu
 
 usage() {
     cat <<'EOF'
-Usage: ./build.sh [debug|release|package]
+Usage: ./build.sh [debug|release|package|configure]
 
-  debug    Build the Debug target for the current platform (default).
-  release  Build the Release target for the current platform.
-  package  Build the macOS Release DMG.
+  debug      Build the Debug target for the current platform (default).
+  release    Build the Release target for the current platform.
+  package    Build the macOS Release DMG.
+  configure  Configure the Debug build and refresh the compile database.
 
 macOS builds SwiftDM. Linux and Windows build SwiftDMCoreTests.
 On Windows, run this script from Git Bash or MSYS2.
@@ -21,7 +22,7 @@ fi
 
 mode=${1:-debug}
 case "$mode" in
-    debug)
+    debug|configure)
         configuration=Debug
         configuration_dir=debug
         ;;
@@ -77,6 +78,19 @@ if [ "$target" = SwiftDMCoreTests ]; then
     set -- "$@" -DBUILD_TESTING=ON
 fi
 cmake "$@"
+
+compile_database="$build_dir/compile_commands.json"
+if [ -f "$compile_database" ] && ! cmp -s "$compile_database" build/compile_commands.json; then
+    temporary_database=$(mktemp build/.compile_commands.XXXXXX)
+    trap 'rm -f "$temporary_database"' EXIT
+    cp "$compile_database" "$temporary_database"
+    mv -f "$temporary_database" build/compile_commands.json
+    trap - EXIT
+fi
+
+if [ "$mode" = configure ]; then
+    exit 0
+fi
 
 if [ "$mode" = package ]; then
     cmake --build "$build_dir" --config "$configuration" --target package --parallel 2

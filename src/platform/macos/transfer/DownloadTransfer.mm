@@ -2,6 +2,10 @@
 
 #import <Security/SecProtocolTypes.h>
 
+#include <charconv>
+#include <limits>
+#include <string_view>
+
 #include "DownloadFile.hpp"
 
 using swiftdm::DownloadTask;
@@ -9,10 +13,21 @@ using swiftdm::DownloadTask;
 @interface SDMDownloadTransfer () <NSURLSessionDataDelegate>
 
 - (void)startOnWorker;
+- (std::error_code)openDownloadAtOffset:(std::uint64_t)offset
+                              identity:(std::optional<swiftdm::DownloadFileIdentity>)identity;
+- (void)startRequestAtOffset:(std::uint64_t)offset;
+- (BOOL)resetPartialFile;
 - (void)reportProgress;
 - (void)scheduleProgress;
 - (void)notifyObserverWithDetail:(NSString*)detail;
-- (void)finishWithFailure:(NSString*)detail;
+- (void)finishWithFailure:(NSString*)detail retryable:(BOOL)retryable after:(NSTimeInterval)delay;
+- (BOOL)saveCheckpointForPublication:(BOOL)publishing;
+- (BOOL)clearCheckpoint;
+- (NSString*)strongETag:(NSString*)value;
+- (std::optional<std::uint64_t>)numberFromHeader:(NSString*)value;
+- (std::optional<std::uint64_t>)validatePartialResponse:(NSHTTPURLResponse*)response;
+- (NSTimeInterval)retryDelayForResponse:(NSHTTPURLResponse*)response;
+- (BOOL)isTransientNetworkError:(NSError*)error;
 - (NSString*)fileError:(std::error_code)error action:(NSString*)action;
 - (void)endSessionCancelling:(BOOL)cancel;
 
@@ -21,6 +36,9 @@ using swiftdm::DownloadTask;
 @implementation SDMDownloadTransfer {
     NSURL* _url;
     NSURL* _destination;
+    NSString* _temporaryName;
+    NSURL* _checkpointURL;
+    NSString* _expectedSHA256;
     SDMDownloadObserver _observer;
     dispatch_queue_t _worker;
     NSURLSession* _session;
@@ -28,7 +46,16 @@ using swiftdm::DownloadTask;
     DownloadTask _task;
     DownloadTask::Generation _generation;
     swiftdm::DownloadFile _file;
+    NSString* _etag;
+    NSString* _resource;
+    DownloadTask::Clock::time_point _lastCheckpoint;
+    std::uint64_t _checkpointBytes;
+    std::uint64_t _requestOffset;
+    std::optional<std::uint64_t> _priorTotal;
     BOOL _started;
+    BOOL _fileOpen;
+    BOOL _retrySuggested;
+    NSTimeInterval _retryDelay;
 }
 
 + (BOOL)isDownloadURL:(NSURL*)url {
@@ -36,11 +63,61 @@ using swiftdm::DownloadTask;
     return url.host.length > 0 && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]);
 }
 
++ (NSDictionary*)checkpointAtURL:(NSURL*)url {
+    if (!url) {
+        return nil;
+    }
+    NSDictionary* checkpoint = [NSDictionary dictionaryWithContentsOfURL:url error:nil];
+    if (![checkpoint[@"version"] isEqual:@1] || ![checkpoint[@"bytes"] isKindOfClass:NSNumber.class] ||
+        [checkpoint[@"bytes"] longLongValue] < 0) {
+        return nil;
+    }
+    for (NSString* key in @[ @"total", @"device", @"inode", @"publishing" ]) {
+        if (checkpoint[key] && ![checkpoint[key] isKindOfClass:NSNumber.class]) {
+            return nil;
+        }
+    }
+    if (checkpoint[@"total"] && ([checkpoint[@"total"] longLongValue] < 0 ||
+                                 [checkpoint[@"total"] unsignedLongLongValue] < [checkpoint[@"bytes"] unsignedLongLongValue])) {
+        return nil;
+    }
+    for (NSString* key in @[ @"etag", @"resource" ]) {
+        if (checkpoint[key] && ![checkpoint[key] isKindOfClass:NSString.class]) {
+            return nil;
+        }
+    }
+    return checkpoint;
+}
+
++ (BOOL)hasPublishedFileForCheckpoint:(NSDictionary*)checkpoint destination:(NSURL*)destination {
+    if (![checkpoint[@"publishing"] boolValue] || !checkpoint[@"device"] || !checkpoint[@"inode"]) {
+        return NO;
+    }
+    const swiftdm::DownloadFileIdentity identity{[checkpoint[@"device"] unsignedLongLongValue],
+                                                  [checkpoint[@"inode"] unsignedLongLongValue]};
+    return swiftdm::DownloadFile::matches(destination.fileSystemRepresentation, identity,
+                                          [checkpoint[@"bytes"] unsignedLongLongValue]);
+}
+
 - (instancetype)initWithURL:(NSURL*)url destination:(NSURL*)destination observer:(SDMDownloadObserver)observer {
+    NSString* name = [NSString stringWithFormat:@".SwiftDM-%@.part", NSUUID.UUID.UUIDString];
+    return [self initWithURL:url destination:destination temporaryName:name checkpoint:nil expectedSHA256:nil
+                    observer:observer];
+}
+
+- (instancetype)initWithURL:(NSURL*)url
+                destination:(NSURL*)destination
+              temporaryName:(NSString*)temporaryName
+                 checkpoint:(NSURL*)checkpoint
+             expectedSHA256:(NSString*)expectedSHA256
+                   observer:(SDMDownloadObserver)observer {
     self = [super init];
     if (self) {
         _url = [url copy];
         _destination = [destination copy];
+        _temporaryName = [temporaryName copy];
+        _checkpointURL = [checkpoint copy];
+        _expectedSHA256 = [expectedSHA256.lowercaseString copy];
         _observer = [observer copy];
         _worker = dispatch_queue_create("com.github.inphyy.swiftdm.transfer", DISPATCH_QUEUE_SERIAL);
     }
@@ -53,14 +130,38 @@ using swiftdm::DownloadTask;
     });
 }
 
+- (void)pause {
+    dispatch_async(_worker, ^{
+      if (!self->_task.pause(self->_generation)) {
+          return;
+      }
+      const BOOL saved = [self saveCheckpointForPublication:NO];
+      const auto closeError = self->_file.preserve();
+      self->_fileOpen = NO;
+      [self endSessionCancelling:YES];
+      NSString* detail = self->_task.progress(DownloadTask::Clock::now()).received && !self->_etag.length
+                             ? @"服务器未提供可验证的文件版本。继续时将从头下载。"
+                             : nil;
+      if (!saved) {
+          detail = @"无法保存本次下载进度，将从上次保存的位置继续。";
+      } else if (closeError) {
+          detail = [self fileError:closeError action:@"关闭临时文件"];
+      }
+      [self notifyObserverWithDetail:detail];
+    });
+}
+
 - (void)cancel {
     dispatch_async(_worker, ^{
       if (!self->_task.cancel(self->_generation)) {
           return;
       }
       const auto error = self->_file.discard();
+      self->_fileOpen = NO;
+      const BOOL cleared = [self clearCheckpoint];
       [self endSessionCancelling:YES];
-      [self notifyObserverWithDetail:error ? [self fileError:error action:@"清理临时文件"] : nil];
+      [self notifyObserverWithDetail:error ? [self fileError:error action:@"清理临时文件"]
+                                           : (cleared ? nil : @"无法删除此任务的进度记录。")];
     });
 }
 
@@ -71,18 +172,51 @@ using swiftdm::DownloadTask;
     _started = YES;
     _generation = _task.start();
     if (![SDMDownloadTransfer isDownloadURL:_url] || !_destination.isFileURL) {
-        [self finishWithFailure:@"请输入有效的 HTTP 或 HTTPS 链接并选择保存位置。"];
+        [self finishWithFailure:@"请输入有效的 HTTP 或 HTTPS 链接并选择保存位置。" retryable:NO after:0];
         return;
     }
 
-    NSString* temporaryName = [NSString stringWithFormat:@".SwiftDM-%@.part", NSUUID.UUID.UUIDString];
-    const auto error = _file.open(_destination.URLByDeletingLastPathComponent.fileSystemRepresentation,
-                                  _destination.lastPathComponent.fileSystemRepresentation,
-                                  temporaryName.fileSystemRepresentation);
-    if (error) {
-        [self finishWithFailure:[self fileError:error action:@"创建临时文件"]];
+    NSDictionary* checkpoint = [SDMDownloadTransfer checkpointAtURL:_checkpointURL];
+    _etag = [self strongETag:checkpoint[@"etag"]];
+    _resource = checkpoint[@"resource"];
+    std::optional<swiftdm::DownloadFileIdentity> expectedIdentity;
+    if (checkpoint[@"device"] && checkpoint[@"inode"]) {
+        expectedIdentity = swiftdm::DownloadFileIdentity{[checkpoint[@"device"] unsignedLongLongValue],
+                                                         [checkpoint[@"inode"] unsignedLongLongValue]};
+    }
+    std::uint64_t offset = _etag.length && _resource.length && expectedIdentity
+                               ? [checkpoint[@"bytes"] unsignedLongLongValue]
+                               : 0;
+    if (checkpoint[@"total"]) {
+        _priorTotal = [checkpoint[@"total"] unsignedLongLongValue];
+    }
+    if (!offset && ![self clearCheckpoint]) {
+        [self finishWithFailure:@"无法更新下载进度记录。请检查应用数据目录。" retryable:NO after:0];
         return;
     }
+    auto error = [self openDownloadAtOffset:offset identity:expectedIdentity];
+    if (offset && (error == std::errc::no_such_file_or_directory || error == std::errc::result_out_of_range ||
+                   error == std::errc::state_not_recoverable)) {
+        _file.preserve();
+        if (![self clearCheckpoint]) {
+            [self finishWithFailure:@"无法清除旧的进度记录。" retryable:NO after:0];
+            return;
+        }
+        offset = 0;
+        error = [self openDownloadAtOffset:offset identity:std::nullopt];
+    }
+    if (error) {
+        [self finishWithFailure:[self fileError:error action:@"打开临时文件"] retryable:NO after:0];
+        return;
+    }
+    if (!offset) {
+        _etag = nil;
+        _resource = nil;
+        _priorTotal.reset();
+    }
+    _fileOpen = YES;
+    _checkpointBytes = offset;
+    _lastCheckpoint = DownloadTask::Clock::now();
 
     NSURLSessionConfiguration* configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     configuration.URLCache = nil;
@@ -96,12 +230,51 @@ using swiftdm::DownloadTask;
     callbacks.maxConcurrentOperationCount = 1;
     callbacks.underlyingQueue = _worker;
     _session = [NSURLSession sessionWithConfiguration:configuration delegate:self delegateQueue:callbacks];
+    [self startRequestAtOffset:offset];
+    [self reportProgress];
+}
 
+- (std::error_code)openDownloadAtOffset:(std::uint64_t)offset
+                              identity:(std::optional<swiftdm::DownloadFileIdentity>)identity {
+    const char* directory = _destination.URLByDeletingLastPathComponent.fileSystemRepresentation;
+    const char* filename = _destination.lastPathComponent.fileSystemRepresentation;
+    const char* temporary = _temporaryName.fileSystemRepresentation;
+    if (offset) {
+        return _file.open(directory, filename, temporary, offset, identity);
+    }
+    auto error = _file.open(directory, filename, temporary);
+    if (error == std::errc::file_exists && _checkpointURL) {
+        _file.preserve();
+        error = _file.open(directory, filename, temporary, 0);
+    }
+    return error;
+}
+
+- (void)startRequestAtOffset:(std::uint64_t)offset {
+    _generation = _task.start(offset);
+    _requestOffset = offset;
     NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:_url];
     [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
+    if (offset) {
+        [request setValue:[NSString stringWithFormat:@"bytes=%llu-", (unsigned long long)offset]
+           forHTTPHeaderField:@"Range"];
+        [request setValue:_etag forHTTPHeaderField:@"If-Range"];
+    }
     _request = [_session dataTaskWithRequest:request];
     [_request resume];
-    [self reportProgress];
+}
+
+- (BOOL)resetPartialFile {
+    if (![self clearCheckpoint] || _file.truncate(0)) {
+        return NO;
+    }
+    _etag = nil;
+    _resource = nil;
+    _priorTotal.reset();
+    _checkpointBytes = 0;
+    _requestOffset = 0;
+    _generation = _task.start();
+    return YES;
 }
 
 - (void)reportProgress {
@@ -120,21 +293,178 @@ using swiftdm::DownloadTask;
 
 - (void)notifyObserverWithDetail:(NSString*)detail {
     const auto progress = _task.progress(DownloadTask::Clock::now());
+    const BOOL retryable = _retrySuggested;
+    const auto delay = _retryDelay;
     SDMDownloadObserver observer = _observer;
     dispatch_async(dispatch_get_main_queue(), ^{
+      self->_canRetry = retryable;
+      self->_retryAfter = delay;
       observer(progress, detail);
     });
 }
 
-- (void)finishWithFailure:(NSString*)detail {
+- (void)finishWithFailure:(NSString*)detail retryable:(BOOL)retryable after:(NSTimeInterval)delay {
     if (!_task.fail(_generation)) {
         return;
     }
-    if (const auto cleanupError = _file.discard()) {
+    _retrySuggested = retryable;
+    _retryDelay = delay;
+    if (_checkpointURL) {
+        if (_fileOpen && !_resource) {
+            _file.preserve();
+        } else if (_fileOpen) {
+            if (![self saveCheckpointForPublication:NO]) {
+                detail = [detail stringByAppendingString:@" 无法保存本次进度。"];
+            }
+            _file.preserve();
+        }
+    } else if (const auto cleanupError = _file.discard()) {
         detail = [NSString stringWithFormat:@"%@ %@", detail, [self fileError:cleanupError action:@"清理临时文件"]];
     }
+    _fileOpen = NO;
     [self endSessionCancelling:YES];
     [self notifyObserverWithDetail:detail];
+}
+
+- (BOOL)saveCheckpointForPublication:(BOOL)publishing {
+    if (!_checkpointURL || !_fileOpen) {
+        return YES;
+    }
+    if (_file.flush()) {
+        return NO;
+    }
+    const auto now = DownloadTask::Clock::now();
+    const auto progress = _task.progress(now);
+    NSMutableDictionary* checkpoint = [@{@"version": @1, @"bytes": @(progress.received)} mutableCopy];
+    if (const auto total = progress.total ? progress.total : _priorTotal) {
+        checkpoint[@"total"] = @(*total);
+    }
+    if (_etag.length) {
+        checkpoint[@"etag"] = _etag;
+    }
+    if (_resource.length) {
+        checkpoint[@"resource"] = _resource;
+    }
+    const auto identity = _file.identity();
+    if (!identity) {
+        return NO;
+    }
+    checkpoint[@"device"] = @(identity->device);
+    checkpoint[@"inode"] = @(identity->inode);
+    checkpoint[@"publishing"] = @(publishing);
+    NSData* data = [NSPropertyListSerialization dataWithPropertyList:checkpoint
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0
+                                                               error:nil];
+    if (![data writeToURL:_checkpointURL options:NSDataWritingAtomic error:nil]) {
+        return NO;
+    }
+    _checkpointBytes = progress.received;
+    _lastCheckpoint = now;
+    return YES;
+}
+
+- (BOOL)clearCheckpoint {
+    if (!_checkpointURL) {
+        return YES;
+    }
+    NSError* error;
+    return [NSFileManager.defaultManager removeItemAtURL:_checkpointURL error:&error] ||
+           ([error.domain isEqualToString:NSCocoaErrorDomain] && error.code == NSFileNoSuchFileError);
+}
+
+- (NSString*)strongETag:(NSString*)value {
+    if (![value isKindOfClass:NSString.class] || value.length < 2 || ![value hasPrefix:@"\""] ||
+        ![value hasSuffix:@"\""]) {
+        return nil;
+    }
+    NSRange inside = NSMakeRange(1, value.length - 2);
+    NSString* opaque = [value substringWithRange:inside];
+    if ([opaque containsString:@"\""] ||
+        [opaque rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound ||
+        [opaque rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) {
+        return nil;
+    }
+    return value;
+}
+
+- (std::optional<std::uint64_t>)numberFromHeader:(NSString*)value {
+    const char* text = value.UTF8String;
+    if (!text || !*text) {
+        return std::nullopt;
+    }
+    const std::string_view digits(text);
+    std::uint64_t number;
+    const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), number);
+    return parsed.ec == std::errc{} && parsed.ptr == digits.data() + digits.size() ? std::optional{number}
+                                                                                  : std::nullopt;
+}
+
+- (std::optional<std::uint64_t>)validatePartialResponse:(NSHTTPURLResponse*)response {
+    if (![[self strongETag:[response valueForHTTPHeaderField:@"ETag"]] isEqualToString:_etag] ||
+        ![response.URL.absoluteString isEqualToString:_resource]) {
+        return std::nullopt;
+    }
+    NSString* encoding = [response valueForHTTPHeaderField:@"Content-Encoding"].lowercaseString;
+    if (encoding.length && ![encoding isEqualToString:@"identity"]) {
+        return std::nullopt;
+    }
+    NSString* header = [response valueForHTTPHeaderField:@"Content-Range"];
+    if (![header hasPrefix:@"bytes "]) {
+        return std::nullopt;
+    }
+    NSArray<NSString*>* parts = [[header substringFromIndex:6] componentsSeparatedByString:@"/"];
+    if (parts.count != 2) {
+        return std::nullopt;
+    }
+    NSArray<NSString*>* bounds = [parts[0] componentsSeparatedByString:@"-"];
+    if (bounds.count != 2) {
+        return std::nullopt;
+    }
+    const auto start = [self numberFromHeader:bounds[0]];
+    const auto end = [self numberFromHeader:bounds[1]];
+    const auto total = [self numberFromHeader:parts[1]];
+    if (!start || !end || !total || *start != _requestOffset || *start > *end || *end >= *total ||
+        *end != *total - 1 || *total > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+        (_priorTotal && *_priorTotal != *total) ||
+        (response.expectedContentLength >= 0 &&
+         static_cast<std::uint64_t>(response.expectedContentLength) != *total - *start)) {
+        return std::nullopt;
+    }
+    return total;
+}
+
+- (NSTimeInterval)retryDelayForResponse:(NSHTTPURLResponse*)response {
+    NSString* header = [response valueForHTTPHeaderField:@"Retry-After"];
+    if (const auto seconds = [self numberFromHeader:header]) {
+        return static_cast<double>(*seconds);
+    }
+    if (!header.length) {
+        return 0;
+    }
+    NSDateFormatter* formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    formatter.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+    formatter.dateFormat = @"EEE',' dd MMM yyyy HH:mm:ss 'GMT'";
+    NSDate* date = [formatter dateFromString:header];
+    return date.timeIntervalSinceNow > 0 ? date.timeIntervalSinceNow : 0;
+}
+
+- (BOOL)isTransientNetworkError:(NSError*)error {
+    if (![error.domain isEqualToString:NSURLErrorDomain]) {
+        return NO;
+    }
+    switch (error.code) {
+        case NSURLErrorTimedOut:
+        case NSURLErrorCannotConnectToHost:
+        case NSURLErrorCannotFindHost:
+        case NSURLErrorDNSLookupFailed:
+        case NSURLErrorNetworkConnectionLost:
+        case NSURLErrorNotConnectedToInternet:
+            return YES;
+        default:
+            return NO;
+    }
 }
 
 - (NSString*)fileError:(std::error_code)error action:(NSString*)action {
@@ -176,7 +506,7 @@ using swiftdm::DownloadTask;
                                  [request.URL.scheme.lowercaseString isEqualToString:@"http"];
     if (![SDMDownloadTransfer isDownloadURL:request.URL] || downgradesHTTPS) {
         completionHandler(nil);
-        [self finishWithFailure:@"下载链接重定向到了不安全的地址。请检查链接后重试。"];
+        [self finishWithFailure:@"下载链接重定向到了不安全的地址。请检查链接后重试。" retryable:NO after:0];
         return;
     }
     completionHandler(request);
@@ -190,21 +520,45 @@ using swiftdm::DownloadTask;
         completionHandler(NSURLSessionResponseCancel);
         return;
     }
-    NSHTTPURLResponse* http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse*)response : nil;
-    if (http.statusCode != 200) {
+    NSHTTPURLResponse* http = [response isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse*)response : nil;
+    const NSInteger status = http.statusCode;
+    std::optional<std::uint64_t> total;
+    if (_requestOffset && status == 206) {
+        total = [self validatePartialResponse:http];
+    }
+    if (_requestOffset && (status == 416 || (status == 206 && !total))) {
         completionHandler(NSURLSessionResponseCancel);
-        NSString* detail = [NSString stringWithFormat:@"下载服务器返回 HTTP %ld。请检查链接后重试。", (long)http.statusCode];
-        [self finishWithFailure:detail];
+        if ([self resetPartialFile]) {
+            [self startRequestAtOffset:0];
+        } else {
+            [self finishWithFailure:@"无法重建临时文件。请检查保存位置。" retryable:NO after:0];
+        }
         return;
     }
-    std::optional<std::uint64_t> total;
-    NSString* encoding = [[http valueForHTTPHeaderField:@"Content-Encoding"] lowercaseString];
-    if (http.expectedContentLength >= 0 && (encoding.length == 0 || [encoding isEqualToString:@"identity"])) {
-        total = static_cast<std::uint64_t>(http.expectedContentLength);
+    if (status == 200) {
+        if (_requestOffset && ![self resetPartialFile]) {
+            completionHandler(NSURLSessionResponseCancel);
+            [self finishWithFailure:@"无法重建临时文件。请检查保存位置。" retryable:NO after:0];
+            return;
+        }
+        NSString* encoding = [http valueForHTTPHeaderField:@"Content-Encoding"].lowercaseString;
+        const BOOL identity = !encoding.length || [encoding isEqualToString:@"identity"];
+        if (identity && http.expectedContentLength >= 0) {
+            total = static_cast<std::uint64_t>(http.expectedContentLength);
+        }
+        _etag = identity ? [self strongETag:[http valueForHTTPHeaderField:@"ETag"]] : nil;
+        _resource = http.URL.absoluteString;
+    } else if (status != 206 || !total) {
+        completionHandler(NSURLSessionResponseCancel);
+        const BOOL retryable = status == 408 || status == 429 || status == 500 || status == 502 || status == 503 ||
+                               status == 504;
+        NSString* detail = [NSString stringWithFormat:@"下载服务器返回 HTTP %ld。请检查链接后重试。", (long)status];
+        [self finishWithFailure:detail retryable:retryable after:[self retryDelayForResponse:http]];
+        return;
     }
     if (!_task.acceptResponse(_generation, total, DownloadTask::Clock::now())) {
         completionHandler(NSURLSessionResponseCancel);
-        [self finishWithFailure:@"无法处理服务器响应。请重新开始下载。"];
+        [self finishWithFailure:@"无法处理服务器响应。请重新开始下载。" retryable:NO after:0];
         return;
     }
     completionHandler(NSURLSessionResponseAllow);
@@ -214,15 +568,23 @@ using swiftdm::DownloadTask;
     if (dataTask != _request || !_task.isActive(_generation)) {
         return;
     }
+    const auto now = DownloadTask::Clock::now();
+    const auto offset = _task.progress(now).received;
     if (!_task.canWrite(_generation, data.length)) {
-        [self finishWithFailure:@"服务器返回的数据超过声明的文件大小。请检查链接后重试。"];
+        [self finishWithFailure:@"服务器返回的数据超过声明的文件大小。请检查链接后重试。" retryable:NO after:0];
         return;
     }
-    if (const auto error = _file.write(data.bytes, data.length)) {
-        [self finishWithFailure:[self fileError:error action:@"写入下载文件"]];
+    if (const auto error = _file.write(data.bytes, data.length, offset)) {
+        [self finishWithFailure:[self fileError:error action:@"写入下载文件"] retryable:NO after:0];
         return;
     }
-    _task.recordWrite(_generation, data.length, DownloadTask::Clock::now());
+    _task.recordWrite(_generation, data.length, now);
+    constexpr auto checkpointPeriod = std::chrono::seconds(2);
+    constexpr std::uint64_t checkpointChunk = 8 * 1024 * 1024;
+    if (_checkpointURL && (now - _lastCheckpoint >= checkpointPeriod || offset + data.length - _checkpointBytes >= checkpointChunk) &&
+        ![self saveCheckpointForPublication:NO]) {
+        [self finishWithFailure:@"无法保存下载进度。请检查可用磁盘空间及权限。" retryable:NO after:0];
+    }
 }
 
 - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task didCompleteWithError:(NSError*)error {
@@ -231,19 +593,41 @@ using swiftdm::DownloadTask;
     }
     if (error) {
         NSString* detail = [NSString stringWithFormat:@"连接失败（%@）。请检查网络和链接后重试。", error.localizedDescription];
-        [self finishWithFailure:detail];
+        [self finishWithFailure:detail retryable:[self isTransientNetworkError:error] after:0];
         return;
     }
     if (!_task.canComplete(_generation)) {
-        [self finishWithFailure:@"收到的文件长度与服务器声明不一致。请重新下载。"];
+        [self finishWithFailure:@"收到的文件长度与服务器声明不一致。请重新下载。" retryable:YES after:0];
+        return;
+    }
+    if (_expectedSHA256.length) {
+        _task.beginVerification(_generation);
+        [self notifyObserverWithDetail:nil];
+        const auto length = _task.progress(DownloadTask::Clock::now()).received;
+        if (const auto hashError = _file.verifySHA256(_expectedSHA256.UTF8String, length)) {
+            if (hashError == std::errc::illegal_byte_sequence) {
+                [self clearCheckpoint];
+                _file.discard();
+                _fileOpen = NO;
+                _generation = _task.start();
+                [self finishWithFailure:@"SHA-256 不匹配。请核对来源和校验值后重新下载。" retryable:NO after:0];
+            } else {
+                [self finishWithFailure:[self fileError:hashError action:@"校验下载文件"] retryable:NO after:0];
+            }
+            return;
+        }
+    }
+    if (![self saveCheckpointForPublication:YES]) {
+        [self finishWithFailure:@"无法保存下载完成记录。" retryable:NO after:0];
         return;
     }
     if (const auto publishError = _file.publish()) {
-        [self finishWithFailure:[self fileError:publishError action:@"保存下载文件"]];
+        [self finishWithFailure:[self fileError:publishError action:@"保存下载文件"] retryable:NO after:0];
         return;
     }
     _task.complete(_generation);
     _file.discard();
+    _fileOpen = NO;
     [self endSessionCancelling:NO];
     [self notifyObserverWithDetail:nil];
 }

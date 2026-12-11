@@ -17,7 +17,14 @@ file(GLOB_RECURSE swiftdm_app_sources LIST_DIRECTORIES false CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/app/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/app/*.hpp"
 )
-add_executable(SwiftDM MACOSX_BUNDLE ${swiftdm_app_sources})
+file(GLOB swiftdm_toolbar_assets LIST_DIRECTORIES false CONFIGURE_DEPENDS
+    "${PROJECT_SOURCE_DIR}/res/icons/*.png"
+)
+set_source_files_properties(${swiftdm_toolbar_assets} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/Toolbar")
+set(swiftdm_app_icon "${PROJECT_SOURCE_DIR}/res/app/SwiftDM.icns")
+get_filename_component(swiftdm_app_icon_name "${swiftdm_app_icon}" NAME)
+set_source_files_properties("${swiftdm_app_icon}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+add_executable(SwiftDM MACOSX_BUNDLE ${swiftdm_app_sources} ${swiftdm_toolbar_assets} "${swiftdm_app_icon}")
 target_link_libraries(SwiftDM PRIVATE SwiftDMMacTransfer "${SWIFTDM_APPKIT}")
 
 set(swiftdm_objcxx_sources ${swiftdm_transfer_sources} ${swiftdm_app_sources})
@@ -29,10 +36,12 @@ set_source_files_properties(${swiftdm_objcxx_sources}
 set_target_properties(SwiftDM PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in"
+    MACOSX_BUNDLE_ICON_FILE "${swiftdm_app_icon_name}"
     MACOSX_BUNDLE_GUI_IDENTIFIER com.github.inphyy.swiftdm
-    MACOSX_BUNDLE_BUNDLE_NAME SwiftDM
+    MACOSX_BUNDLE_BUNDLE_NAME "Swift Download Manager"
     MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+    LINK_DEPENDS "${swiftdm_app_icon}"
     XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER com.github.inphyy.swiftdm
 )
 
