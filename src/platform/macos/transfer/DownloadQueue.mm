@@ -3,6 +3,8 @@
 #import "DownloadTransfer.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <sys/stat.h>
 
 using swiftdm::DownloadProgress;
 using swiftdm::DownloadState;
@@ -10,6 +12,9 @@ using swiftdm::DownloadState;
 @interface SDMDownloadItem ()
 @property(nonatomic) NSUInteger retriesUsed;
 @property(nonatomic) NSUInteger revision;
+@property(nonatomic, readwrite) NSURL* source;
+@property(nonatomic, readwrite, nullable) NSNumber* rateLimit;
+@property(nonatomic) BOOL sourceWasUpdated;
 @end
 
 @implementation SDMDownloadItem
@@ -48,6 +53,8 @@ using swiftdm::DownloadState;
         _identifier = identifier;
         _lastAttempt = [values[@"lastAttempt"] isKindOfClass:NSDate.class] ? values[@"lastAttempt"] : nil;
         _detail = [values[@"detail"] isKindOfClass:NSString.class] ? values[@"detail"] : nil;
+        _rateLimit = [values[@"rateLimit"] isKindOfClass:NSNumber.class] ? values[@"rateLimit"] : nil;
+        _sourceWasUpdated = [values[@"sourceWasUpdated"] boolValue];
         _progress.state = static_cast<DownloadState>(state);
         _progress.received = [values[@"received"] unsignedLongLongValue];
         if ([values[@"total"] isKindOfClass:NSNumber.class] && [values[@"total"] longLongValue] >= 0 &&
@@ -68,6 +75,8 @@ using swiftdm::DownloadState;
     if (_lastAttempt) values[@"lastAttempt"] = _lastAttempt;
     if (_detail) values[@"detail"] = _detail;
     if (_expectedSHA256.length) values[@"sha256"] = _expectedSHA256;
+    if (_rateLimit) values[@"rateLimit"] = _rateLimit;
+    if (_sourceWasUpdated) values[@"sourceWasUpdated"] = @YES;
     return values;
 }
 
@@ -105,6 +114,7 @@ using swiftdm::DownloadState;
 
 @interface SDMDownloadQueue ()
 
+- (NSString*)suggestedFilenameForURL:(NSURL*)url;
 - (NSURL*)historyURLForItem:(SDMDownloadItem*)item;
 - (NSURL*)checkpointURLForItem:(SDMDownloadItem*)item;
 - (void)loadHistory;
@@ -126,6 +136,7 @@ using swiftdm::DownloadState;
     NSUserDefaults* _preferences;
     NSMutableArray<SDMDownloadItem*>* _items;
     NSMutableDictionary<NSUUID*, SDMDownloadTransfer*>* _transfers;
+    std::shared_ptr<swiftdm::DownloadBandwidth> _sharedBandwidth;
     BOOL _quitting;
     void (^_quitCompletion)(void);
 }
@@ -147,6 +158,9 @@ using swiftdm::DownloadState;
         _preferences = preferences;
         _items = [NSMutableArray array];
         _transfers = [NSMutableDictionary dictionary];
+        _settings = [[SDMDownloadSettings alloc] initWithPreferences:_preferences];
+        _sharedBandwidth = std::make_shared<swiftdm::DownloadBandwidth>();
+        _sharedBandwidth->setRate(_settings.globalKBps * 1000);
         NSString* path = [_preferences stringForKey:@"DownloadDirectory"];
         _saveDirectory = path.length ? [NSURL fileURLWithPath:path isDirectory:YES]
                                      : [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory
@@ -183,6 +197,20 @@ using swiftdm::DownloadState;
     return rate;
 }
 
+- (SDMDownloadSettings*)editableSettings {
+    return [[SDMDownloadSettings alloc] initWithPreferences:_preferences];
+}
+
+- (void)applyDownloadSettings:(SDMDownloadSettings*)settings {
+    _settings = settings;
+    [_settings saveToPreferences:_preferences];
+    _sharedBandwidth->setRate(settings.globalKBps * 1000);
+    for (SDMDownloadItem* item in _items) {
+        const auto rate = item.rateLimit ? item.rateLimit.unsignedIntegerValue : settings.perDownloadKBps;
+        [_transfers[item.identifier] setRateLimitBytesPerSecond:rate * 1000];
+    }
+}
+
 - (void)applySaveDirectory:(NSURL*)directory parallelDownloads:(NSUInteger)parallel retries:(NSUInteger)retries {
     _saveDirectory = directory;
     _parallelDownloads = std::clamp<NSUInteger>(parallel, 1, 8);
@@ -195,14 +223,63 @@ using swiftdm::DownloadState;
 }
 
 - (BOOL)containsPendingDestination:(NSURL*)destination {
-    NSURL* standardized = destination.URLByStandardizingPath;
+    NSURL* directory = destination.URLByDeletingLastPathComponent.URLByResolvingSymlinksInPath;
+    NSString* name = destination.lastPathComponent;
+    NSNumber* caseSensitive = nil;
+    [directory getResourceValue:&caseSensitive forKey:NSURLVolumeSupportsCaseSensitiveNamesKey error:nil];
+    const NSStringCompareOptions options = caseSensitive && !caseSensitive.boolValue ? NSCaseInsensitiveSearch : 0;
     for (SDMDownloadItem* item in _items) {
         if (item.progress.state != DownloadState::Completed && item.progress.state != DownloadState::Cancelled &&
-            [item.destination.URLByStandardizingPath isEqual:standardized]) {
+            [name compare:item.destination.lastPathComponent options:options] == NSOrderedSame &&
+            [item.destination.URLByDeletingLastPathComponent.URLByResolvingSymlinksInPath isEqual:directory]) {
             return YES;
         }
     }
     return NO;
+}
+
+- (SDMDownloadItem*)addSource:(NSURL*)source expectedSHA256:(NSString*)expectedSHA256 {
+    if (_quitting || ![SDMDownloadTransfer isDownloadURL:source]) {
+        _lastError = @"无法新建下载。";
+        return nil;
+    }
+    NSURL* directory = self.saveDirectory;
+    if (!directory.isFileURL) {
+        _lastError = @"请在设置中选择默认下载目录。";
+        return nil;
+    }
+    NSString* filename = [self suggestedFilenameForURL:source];
+    NSString* category = [_settings categoryForFilename:filename];
+    if (category) {
+        directory = [directory URLByAppendingPathComponent:category isDirectory:YES];
+    }
+    NSError* error = nil;
+    if (![NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES
+                                                attributes:nil error:&error]) {
+        _lastError = [NSString stringWithFormat:@"无法打开下载目录。%@", error.localizedDescription ?: @""];
+        return nil;
+    }
+
+    NSString* extension = filename.pathExtension;
+    NSString* stem = filename.stringByDeletingPathExtension;
+    NSString* candidate = filename;
+    for (NSUInteger suffix = 1;; ++suffix) {
+        NSURL* destination = [directory URLByAppendingPathComponent:candidate isDirectory:NO];
+        struct stat entry;
+        if (lstat(destination.fileSystemRepresentation, &entry) == -1) {
+            if (errno != ENOENT) {
+                _lastError = @"无法检查保存位置。请在设置中确认下载目录及其访问权限。";
+                return nil;
+            }
+            if (![self containsPendingDestination:destination]) {
+                return [self addSource:source destination:destination expectedSHA256:expectedSHA256];
+            }
+        }
+        candidate = [NSString stringWithFormat:@"%@ (%lu)", stem, (unsigned long)suffix];
+        if (extension.length) {
+            candidate = [candidate stringByAppendingPathExtension:extension];
+        }
+    }
 }
 
 - (SDMDownloadItem*)addSource:(NSURL*)source destination:(NSURL*)destination expectedSHA256:(NSString*)expectedSHA256 {
@@ -240,7 +317,7 @@ using swiftdm::DownloadState;
     if (_quitting || !item.canResume) return;
     if ((item.progress.state == DownloadState::Cancelled && [self containsPendingDestination:item.destination]) ||
         [NSFileManager.defaultManager fileExistsAtPath:item.destination.path]) {
-        item.detail = @"此保存位置已被占用。请移走同名文件或新建下载并选择其他位置。";
+        item.detail = @"此保存位置已被占用。请移走同名文件后重试，或重新新建下载。";
         [self notifyChangeForItem:item reload:NO];
         return;
     }
@@ -248,6 +325,34 @@ using swiftdm::DownloadState;
     ++item.revision;
     [self changeItem:item toState:DownloadState::Queued detail:nil];
     [self startWaitingItems];
+}
+
+- (BOOL)replaceSource:(NSURL*)source forItem:(SDMDownloadItem*)item {
+    if (_quitting || !item.canResume || ![SDMDownloadTransfer isDownloadURL:source]) return NO;
+    NSURL* previous = item.source;
+    const BOOL previouslyUpdated = item.sourceWasUpdated;
+    item.source = source;
+    item.sourceWasUpdated = previouslyUpdated || ![source isEqual:previous];
+    if (![self persistItem:item]) {
+        item.source = previous;
+        item.sourceWasUpdated = previouslyUpdated;
+        return NO;
+    }
+    [self resumeItem:item];
+    return YES;
+}
+
+- (BOOL)setRateLimit:(NSNumber*)limit forItem:(SDMDownloadItem*)item {
+    if (limit && (limit.longLongValue < 0 || limit.unsignedLongLongValue > 10000000)) return NO;
+    NSNumber* previous = item.rateLimit;
+    item.rateLimit = limit;
+    if (![self persistItem:item]) {
+        item.rateLimit = previous;
+        return NO;
+    }
+    const NSUInteger rate = limit ? limit.unsignedIntegerValue : _settings.perDownloadKBps;
+    [_transfers[item.identifier] setRateLimitBytesPerSecond:rate * 1000];
+    return YES;
 }
 
 - (void)cancelItem:(SDMDownloadItem*)item {
@@ -285,6 +390,36 @@ using swiftdm::DownloadState;
         [self pauseItem:item];
     }
     [self finishQuittingIfIdle];
+}
+
+- (NSString*)suggestedFilenameForURL:(NSURL*)url {
+    NSString* path = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES].percentEncodedPath;
+    if (!path.length || [path hasSuffix:@"/"]) {
+        return @"download";
+    }
+    NSMutableCharacterSet* invalid = [NSCharacterSet.controlCharacterSet mutableCopy];
+    [invalid addCharactersInString:@"/:\\"];
+    NSString* name = path.lastPathComponent.stringByRemovingPercentEncoding;
+    name = [[name componentsSeparatedByCharactersInSet:invalid] componentsJoinedByString:@"_"];
+    NSCharacterSet* outerCharacters = [NSCharacterSet characterSetWithCharactersInString:@". "];
+    name = [name stringByTrimmingCharactersInSet:outerCharacters];
+    constexpr auto suggestedNameLimit = 180;
+    if ([name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > suggestedNameLimit) {
+        NSMutableString* shortened = [NSMutableString string];
+        __block NSUInteger bytes = 0;
+        [name enumerateSubstringsInRange:NSMakeRange(0, name.length)
+                                options:NSStringEnumerationByComposedCharacterSequences
+                             usingBlock:^(NSString* part, NSRange range, NSRange enclosing, BOOL* stop) {
+                               bytes += [part lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+                               if (bytes > suggestedNameLimit) {
+                                   *stop = YES;
+                               } else {
+                                   [shortened appendString:part];
+                               }
+                             }];
+        name = [shortened stringByTrimmingCharactersInSet:outerCharacters];
+    }
+    return name.length ? name : @"download";
 }
 
 - (NSURL*)historyURLForItem:(SDMDownloadItem*)item {
@@ -397,6 +532,9 @@ using swiftdm::DownloadState;
           SDMDownloadItem* liveItem = weakItem;
           if (liveItem) [weakQueue updateItem:liveItem withProgress:update detail:detail];
         }];
+    [transfer configureWithSettings:_settings sharedBandwidth:_sharedBandwidth];
+    if (item.rateLimit) [transfer setRateLimitBytesPerSecond:item.rateLimit.unsignedIntegerValue * 1000];
+    [transfer setSourceWasUpdated:item.sourceWasUpdated];
     _transfers[item.identifier] = transfer;
     [self notifyChangeForItem:item reload:YES];
     [transfer start];
@@ -424,6 +562,9 @@ using swiftdm::DownloadState;
             [self removeFileAtURL:[self checkpointURLForItem:item]];
         }
         [self notifyChangeForItem:item reload:YES];
+        if (progress.state == DownloadState::Completed && _settings.showCompletion && self.completionObserver) {
+            self.completionObserver(item);
+        }
     }
     [self startWaitingItems];
     [self finishQuittingIfIdle];

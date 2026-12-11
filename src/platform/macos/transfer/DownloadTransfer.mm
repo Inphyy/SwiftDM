@@ -1,21 +1,48 @@
 #import "DownloadTransfer.h"
+#import "DownloadSettings.h"
 
 #import <Security/SecProtocolTypes.h>
 
 #include <charconv>
+#include <algorithm>
 #include <limits>
 #include <string_view>
 
 #include "DownloadFile.hpp"
 
 using swiftdm::DownloadTask;
+using swiftdm::ByteRange;
+using swiftdm::SegmentScheduler;
+
+@interface SDMRangeRequest : NSObject
+@property(nonatomic) std::uint64_t lease;
+@property(nonatomic) ByteRange original;
+@property(nonatomic, strong) NSURLSessionDataTask* task;
+@property(nonatomic) BOOL accepted;
+@end
+@implementation SDMRangeRequest
+@end
+
+@interface SDMTransferEvent : NSObject
+@property(nonatomic, strong) NSURLSessionTask* task;
+@property(nonatomic, strong) NSData* data;
+@property(nonatomic, strong) NSError* error;
+@property(nonatomic) NSUInteger consumed;
+@end
+@implementation SDMTransferEvent
+@end
 
 @interface SDMDownloadTransfer () <NSURLSessionDataDelegate>
 
++ (std::optional<std::vector<ByteRange>>)rangesInCheckpoint:(NSDictionary*)checkpoint;
 - (void)startOnWorker;
 - (std::error_code)openDownloadAtOffset:(std::uint64_t)offset
                               identity:(std::optional<swiftdm::DownloadFileIdentity>)identity;
 - (void)startRequestAtOffset:(std::uint64_t)offset;
+- (NSMutableURLRequest*)requestWithRange:(NSString*)range;
+- (void)startReading:(NSURLSessionDataTask*)task;
+- (void)balanceSegments;
+- (void)restartSequentialDownload;
 - (BOOL)resetPartialFile;
 - (void)reportProgress;
 - (void)scheduleProgress;
@@ -25,11 +52,20 @@ using swiftdm::DownloadTask;
 - (BOOL)clearCheckpoint;
 - (NSString*)strongETag:(NSString*)value;
 - (std::optional<std::uint64_t>)numberFromHeader:(NSString*)value;
-- (std::optional<std::uint64_t>)validatePartialResponse:(NSHTTPURLResponse*)response;
+- (std::optional<std::uint64_t>)validatePartialResponse:(NSHTTPURLResponse*)response
+                                                offset:(std::uint64_t)offset
+                                                   end:(std::optional<std::uint64_t>)end;
 - (NSTimeInterval)retryDelayForResponse:(NSHTTPURLResponse*)response;
 - (BOOL)isTransientNetworkError:(NSError*)error;
 - (NSString*)fileError:(std::error_code)error action:(NSString*)action;
 - (void)endSessionCancelling:(BOOL)cancel;
+- (BOOL)knowsRequest:(NSURLSessionTask*)task;
+- (void)drainEvents;
+- (void)holdReads;
+- (void)resumeReads;
+- (void)writeEvent:(SDMTransferEvent*)event count:(NSUInteger)count;
+- (void)finishRequest:(NSURLSessionTask*)task error:(NSError*)error;
+- (void)publishDownload;
 
 @end
 
@@ -43,6 +79,24 @@ using swiftdm::DownloadTask;
     dispatch_queue_t _worker;
     NSURLSession* _session;
     NSURLSessionDataTask* _request;
+    NSURLSessionDataTask* _probe;
+    NSMutableDictionary<NSNumber*, SDMRangeRequest*>* _rangeRequests;
+    NSMutableArray<SDMTransferEvent*>* _events;
+    NSMutableSet<NSURLSessionTask*>* _heldReads;
+    NSUInteger _pendingBytes;
+    BOOL _drainScheduled;
+    BOOL _readsHeld;
+    SDMDownloadSettings* _settings;
+    swiftdm::DownloadBandwidth _bandwidth;
+    std::shared_ptr<swiftdm::DownloadBandwidth> _sharedBandwidth;
+    std::optional<SegmentScheduler> _segments;
+    swiftdm::ConnectionController _connections;
+    BOOL _sequentialOnly;
+    BOOL _rangeVerified;
+    BOOL _sourceWasUpdated;
+    BOOL _verifyReplacement;
+    DownloadTask::Clock::time_point _congestedUntil;
+    DownloadTask::Clock::time_point _diskPauseUntil;
     DownloadTask _task;
     DownloadTask::Generation _generation;
     swiftdm::DownloadFile _file;
@@ -68,7 +122,8 @@ using swiftdm::DownloadTask;
         return nil;
     }
     NSDictionary* checkpoint = [NSDictionary dictionaryWithContentsOfURL:url error:nil];
-    if (![checkpoint[@"version"] isEqual:@1] || ![checkpoint[@"bytes"] isKindOfClass:NSNumber.class] ||
+    if ((![checkpoint[@"version"] isEqual:@1] && ![checkpoint[@"version"] isEqual:@2]) ||
+        ![checkpoint[@"bytes"] isKindOfClass:NSNumber.class] ||
         [checkpoint[@"bytes"] longLongValue] < 0) {
         return nil;
     }
@@ -86,9 +141,33 @@ using swiftdm::DownloadTask;
             return nil;
         }
     }
-    return checkpoint;
+    return [self rangesInCheckpoint:checkpoint] ? checkpoint : nil;
 }
 
++ (std::optional<std::vector<ByteRange>>)rangesInCheckpoint:(NSDictionary*)checkpoint {
+    std::vector<ByteRange> ranges;
+    if (![checkpoint[@"version"] isEqual:@2]) {
+        const auto count = [checkpoint[@"bytes"] unsignedLongLongValue];
+        if (count) ranges.push_back({0, count});
+        return ranges;
+    }
+    NSArray* saved = checkpoint[@"ranges"];
+    if (![saved isKindOfClass:NSArray.class] || !checkpoint[@"total"]) return std::nullopt;
+    const auto total = [checkpoint[@"total"] unsignedLongLongValue];
+    std::uint64_t previous = 0;
+    std::uint64_t count = 0;
+    for (NSArray* pair in saved) {
+        if (![pair isKindOfClass:NSArray.class] || pair.count != 2 ||
+            ![pair[0] isKindOfClass:NSNumber.class] || ![pair[1] isKindOfClass:NSNumber.class]) return std::nullopt;
+        const auto begin = [pair[0] unsignedLongLongValue];
+        const auto end = [pair[1] unsignedLongLongValue];
+        if (begin < previous || begin >= end || end > total) return std::nullopt;
+        ranges.push_back({begin, end});
+        previous = end;
+        count += end - begin;
+    }
+    return count == [checkpoint[@"bytes"] unsignedLongLongValue] ? std::optional{ranges} : std::nullopt;
+}
 + (BOOL)hasPublishedFileForCheckpoint:(NSDictionary*)checkpoint destination:(NSURL*)destination {
     if (![checkpoint[@"publishing"] boolValue] || !checkpoint[@"device"] || !checkpoint[@"inode"]) {
         return NO;
@@ -120,8 +199,26 @@ using swiftdm::DownloadTask;
         _expectedSHA256 = [expectedSHA256.lowercaseString copy];
         _observer = [observer copy];
         _worker = dispatch_queue_create("com.github.inphyy.swiftdm.transfer", DISPATCH_QUEUE_SERIAL);
+        _rangeRequests = [NSMutableDictionary dictionary];
+        _events = [NSMutableArray array];
+        _heldReads = [NSMutableSet set];
     }
     return self;
+}
+
+- (void)configureWithSettings:(SDMDownloadSettings*)settings
+              sharedBandwidth:(std::shared_ptr<swiftdm::DownloadBandwidth>)sharedBandwidth {
+    _settings = settings;
+    _sharedBandwidth = std::move(sharedBandwidth);
+    [self setRateLimitBytesPerSecond:settings.perDownloadKBps * 1000];
+}
+
+- (void)setRateLimitBytesPerSecond:(std::uint64_t)bytesPerSecond {
+    _bandwidth.setRate(bytesPerSecond);
+}
+
+- (void)setSourceWasUpdated:(BOOL)updated {
+    _sourceWasUpdated = updated;
 }
 
 - (void)start {
@@ -172,11 +269,18 @@ using swiftdm::DownloadTask;
     _started = YES;
     _generation = _task.start();
     if (![SDMDownloadTransfer isDownloadURL:_url] || !_destination.isFileURL) {
-        [self finishWithFailure:@"请输入有效的 HTTP 或 HTTPS 链接并选择保存位置。" retryable:NO after:0];
+        [self finishWithFailure:@"请检查下载链接和默认下载目录。" retryable:NO after:0];
         return;
     }
 
     NSDictionary* checkpoint = [SDMDownloadTransfer checkpointAtURL:_checkpointURL];
+    const BOOL sourceChanged = _sourceWasUpdated && ![checkpoint[@"source"] isEqual:_url.absoluteString];
+    NSString* previousSource = checkpoint[@"source"] ?: checkpoint[@"resource"];
+    NSURL* previous = previousSource.length ? [NSURL URLWithString:previousSource] : nil;
+    const BOOL sameOrigin = [_url.scheme.lowercaseString isEqualToString:previous.scheme.lowercaseString] &&
+        [_url.host.lowercaseString isEqualToString:previous.host.lowercaseString] &&
+        (_url.port == previous.port || [_url.port isEqual:previous.port]);
+    _verifyReplacement = sourceChanged && _expectedSHA256.length && sameOrigin;
     _etag = [self strongETag:checkpoint[@"etag"]];
     _resource = checkpoint[@"resource"];
     std::optional<swiftdm::DownloadFileIdentity> expectedIdentity;
@@ -184,9 +288,10 @@ using swiftdm::DownloadTask;
         expectedIdentity = swiftdm::DownloadFileIdentity{[checkpoint[@"device"] unsignedLongLongValue],
                                                          [checkpoint[@"inode"] unsignedLongLongValue]};
     }
-    std::uint64_t offset = _etag.length && _resource.length && expectedIdentity
-                               ? [checkpoint[@"bytes"] unsignedLongLongValue]
-                               : 0;
+    const auto savedRanges = [SDMDownloadTransfer rangesInCheckpoint:checkpoint].value_or(std::vector<ByteRange>{});
+    std::uint64_t offset = _etag.length && _resource.length && expectedIdentity && !savedRanges.empty() &&
+                               (!sourceChanged || _verifyReplacement)
+                               ? savedRanges.back().end : 0;
     if (checkpoint[@"total"]) {
         _priorTotal = [checkpoint[@"total"] unsignedLongLongValue];
     }
@@ -215,7 +320,7 @@ using swiftdm::DownloadTask;
         _priorTotal.reset();
     }
     _fileOpen = YES;
-    _checkpointBytes = offset;
+    _checkpointBytes = offset ? [checkpoint[@"bytes"] unsignedLongLongValue] : 0;
     _lastCheckpoint = DownloadTask::Clock::now();
 
     NSURLSessionConfiguration* configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
@@ -223,6 +328,11 @@ using swiftdm::DownloadTask;
     configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     configuration.timeoutIntervalForRequest = 60;
     configuration.timeoutIntervalForResource = 7 * 24 * 60 * 60;
+    configuration.HTTPMaximumConnectionsPerHost = std::max<NSUInteger>(1, _settings.maximumConnections);
+    if (_settings && ![_settings configureSession:configuration]) {
+        [self finishWithFailure:@"代理配置无效。请检查代理地址和端口。" retryable:NO after:0];
+        return;
+    }
     if (@available(macOS 10.15, *)) {
         configuration.TLSMinimumSupportedProtocolVersion = tls_protocol_version_TLSv12;
     }
@@ -230,7 +340,20 @@ using swiftdm::DownloadTask;
     callbacks.maxConcurrentOperationCount = 1;
     callbacks.underlyingQueue = _worker;
     _session = [NSURLSession sessionWithConfiguration:configuration delegate:self delegateQueue:callbacks];
-    [self startRequestAtOffset:offset];
+    if (offset && _priorTotal && [checkpoint[@"version"] isEqual:@2]) {
+        _segments.emplace();
+        _segments->restore(*_priorTotal, savedRanges);
+        _generation = _task.start(_checkpointBytes);
+        _connections.configure(_settings.segmentation, _settings.maximumConnections, _lastCheckpoint, _checkpointBytes);
+        if (_checkpointBytes == *_priorTotal) {
+            _task.acceptResponse(_generation, _priorTotal, _lastCheckpoint);
+            [self publishDownload];
+            return;
+        }
+        [self balanceSegments];
+    } else {
+        [self startRequestAtOffset:offset];
+    }
     [self reportProgress];
 }
 
@@ -253,15 +376,105 @@ using swiftdm::DownloadTask;
 - (void)startRequestAtOffset:(std::uint64_t)offset {
     _generation = _task.start(offset);
     _requestOffset = offset;
+    NSString* range = offset ? [NSString stringWithFormat:@"bytes=%llu-", (unsigned long long)offset] : nil;
+    _request = [_session dataTaskWithRequest:[self requestWithRange:range]];
+    [self startReading:_request];
+}
+
+- (NSMutableURLRequest*)requestWithRange:(NSString*)range {
     NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:_url];
     [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
-    if (offset) {
-        [request setValue:[NSString stringWithFormat:@"bytes=%llu-", (unsigned long long)offset]
-           forHTTPHeaderField:@"Range"];
+    if (range) {
+        [request setValue:range forHTTPHeaderField:@"Range"];
         [request setValue:_etag forHTTPHeaderField:@"If-Range"];
     }
-    _request = [_session dataTaskWithRequest:request];
-    [_request resume];
+    return request;
+}
+
+- (void)startReading:(NSURLSessionDataTask*)task {
+    if (_readsHeld) {
+        [_heldReads addObject:task];
+    } else {
+        [task resume];
+    }
+}
+
+- (void)balanceSegments {
+    const auto now = DownloadTask::Clock::now();
+    const auto progress = _task.progress(now);
+    if (!_segments) {
+        constexpr std::uint64_t minimumTotal = 2 * 1024 * 1024;
+        if (_sequentialOnly || !_request || !_etag.length || !_resource.length ||
+            !progress.total || *progress.total < minimumTotal || !progress.received ||
+            progress.received == *progress.total || _settings.segmentation == swiftdm::SegmentationMode::Single ||
+            _settings.maximumConnections <= 1) {
+            return;
+        }
+        _priorTotal = progress.total;
+        if (!_rangeVerified) {
+            if (!_probe) {
+                _probe = [_session dataTaskWithRequest:[self requestWithRange:@"bytes=0-0"]];
+                [self startReading:_probe];
+            }
+            return;
+        }
+        _segments.emplace();
+        _segments->restore(*progress.total, {{0, progress.received}});
+        const auto current = _segments->acquire(now, false);
+        SDMRangeRequest* initial = [[SDMRangeRequest alloc] init];
+        initial.lease = current->id;
+        initial.original = {_requestOffset, *progress.total};
+        initial.task = _request;
+        initial.accepted = YES;
+        _rangeRequests[@(_request.taskIdentifier)] = initial;
+        _request = nil;
+        _connections.configure(_settings.segmentation, _settings.maximumConnections, now, progress.received);
+    }
+
+    const BOOL congested = now < _congestedUntil || _events.count > 1;
+    const auto target = _connections.sample(now, progress.received, congested);
+    while (_segments->activeCount() > target) {
+        SDMRangeRequest* newest = nil;
+        for (SDMRangeRequest* request in _rangeRequests.objectEnumerator) {
+            if (!newest || request.lease > newest.lease) newest = request;
+        }
+        _segments->release(newest.lease);
+        [_rangeRequests removeObjectForKey:@(newest.task.taskIdentifier)];
+        [_heldReads removeObject:newest.task];
+        [newest.task cancel];
+    }
+    while (_segments->activeCount() < target) {
+        const auto assignment = _segments->acquire(now, target > 1);
+        if (!assignment) break;
+        const auto range = assignment->range;
+        NSString* header = [NSString stringWithFormat:@"bytes=%llu-%llu", (unsigned long long)range.begin,
+                                                       (unsigned long long)(range.end - 1)];
+        SDMRangeRequest* request = [[SDMRangeRequest alloc] init];
+        request.lease = assignment->id;
+        request.original = range;
+        request.task = [_session dataTaskWithRequest:[self requestWithRange:header]];
+        _rangeRequests[@(request.task.taskIdentifier)] = request;
+        [self startReading:request.task];
+    }
+}
+
+- (void)restartSequentialDownload {
+    [_request cancel];
+    [_probe cancel];
+    _probe = nil;
+    for (SDMRangeRequest* request in _rangeRequests.objectEnumerator) [request.task cancel];
+    [_rangeRequests removeAllObjects];
+    [_heldReads removeAllObjects];
+    [_events removeAllObjects];
+    _pendingBytes = 0;
+    _readsHeld = NO;
+    _segments.reset();
+    _sequentialOnly = YES;
+    if ([self resetPartialFile]) {
+        [self startRequestAtOffset:0];
+    } else {
+        [self finishWithFailure:@"无法重建临时文件。请检查保存位置。" retryable:NO after:0];
+    }
 }
 
 - (BOOL)resetPartialFile {
@@ -278,6 +491,7 @@ using swiftdm::DownloadTask;
 }
 
 - (void)reportProgress {
+    [self balanceSegments];
     [self notifyObserverWithDetail:nil];
     [self scheduleProgress];
 }
@@ -335,7 +549,14 @@ using swiftdm::DownloadTask;
     }
     const auto now = DownloadTask::Clock::now();
     const auto progress = _task.progress(now);
-    NSMutableDictionary* checkpoint = [@{@"version": @1, @"bytes": @(progress.received)} mutableCopy];
+    NSMutableDictionary* checkpoint = [@{@"version": _segments ? @2 : @1, @"bytes": @(progress.received)} mutableCopy];
+    if (_segments) {
+        NSMutableArray* ranges = [NSMutableArray array];
+        for (const auto& range : _segments->completed()) {
+            [ranges addObject:@[@(range.begin), @(range.end)]];
+        }
+        checkpoint[@"ranges"] = ranges;
+    }
     if (const auto total = progress.total ? progress.total : _priorTotal) {
         checkpoint[@"total"] = @(*total);
     }
@@ -345,6 +566,7 @@ using swiftdm::DownloadTask;
     if (_resource.length) {
         checkpoint[@"resource"] = _resource;
     }
+    checkpoint[@"source"] = _url.absoluteString;
     const auto identity = _file.identity();
     if (!identity) {
         return NO;
@@ -400,9 +622,11 @@ using swiftdm::DownloadTask;
                                                                                   : std::nullopt;
 }
 
-- (std::optional<std::uint64_t>)validatePartialResponse:(NSHTTPURLResponse*)response {
+- (std::optional<std::uint64_t>)validatePartialResponse:(NSHTTPURLResponse*)response
+                                                offset:(std::uint64_t)offset
+                                                   end:(std::optional<std::uint64_t>)requestedEnd {
     if (![[self strongETag:[response valueForHTTPHeaderField:@"ETag"]] isEqualToString:_etag] ||
-        ![response.URL.absoluteString isEqualToString:_resource]) {
+        (!_verifyReplacement && ![response.URL.absoluteString isEqualToString:_resource])) {
         return std::nullopt;
     }
     NSString* encoding = [response valueForHTTPHeaderField:@"Content-Encoding"].lowercaseString;
@@ -424,11 +648,12 @@ using swiftdm::DownloadTask;
     const auto start = [self numberFromHeader:bounds[0]];
     const auto end = [self numberFromHeader:bounds[1]];
     const auto total = [self numberFromHeader:parts[1]];
-    if (!start || !end || !total || *start != _requestOffset || *start > *end || *end >= *total ||
-        *end != *total - 1 || *total > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+    if (!start || !end || !total || *start != offset || *start > *end || *end >= *total ||
+        *end + 1 != requestedEnd.value_or(*total) ||
+        *total > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
         (_priorTotal && *_priorTotal != *total) ||
         (response.expectedContentLength >= 0 &&
-         static_cast<std::uint64_t>(response.expectedContentLength) != *total - *start)) {
+         static_cast<std::uint64_t>(response.expectedContentLength) != *end - *start + 1)) {
         return std::nullopt;
     }
     return total;
@@ -484,12 +709,206 @@ using swiftdm::DownloadTask;
 
 - (void)endSessionCancelling:(BOOL)cancel {
     NSURLSession* session = _session;
+    [_probe cancel];
+    _probe = nil;
     _request = nil;
     _session = nil;
+    [_rangeRequests removeAllObjects];
+    [_heldReads removeAllObjects];
+    [_events removeAllObjects];
+    _pendingBytes = 0;
     if (cancel) {
         [session invalidateAndCancel];
     } else {
         [session finishTasksAndInvalidate];
+    }
+}
+
+- (BOOL)knowsRequest:(NSURLSessionTask*)task {
+    return task == _request || task == _probe || _rangeRequests[@(task.taskIdentifier)].task == task;
+}
+
+- (void)drainEvents {
+    if (_drainScheduled) return;
+    while (_events.count && _task.isActive(_generation)) {
+        SDMTransferEvent* event = _events.firstObject;
+        const NSUInteger remaining = event.data.length - event.consumed;
+        const BOOL known = [self knowsRequest:event.task];
+        if (!known || !event.data) {
+            [_events removeObjectAtIndex:0];
+            _pendingBytes -= remaining;
+            if (known) [self finishRequest:event.task error:event.error];
+            continue;
+        }
+        const auto now = DownloadTask::Clock::now();
+        constexpr NSUInteger writeBlock = 64 * 1024;
+        const auto granted = now >= _diskPauseUntil
+            ? _bandwidth.take(std::min(remaining, writeBlock), now, _sharedBandwidth.get()) : 0;
+        if (!granted) break;
+        event.consumed += granted;
+        _pendingBytes -= granted;
+        if (event.consumed == event.data.length) [_events removeObjectAtIndex:0];
+        [self writeEvent:event count:granted];
+    }
+    if (!_task.isActive(_generation)) return;
+    if (!_events.count && DownloadTask::Clock::now() >= _diskPauseUntil) {
+        [self resumeReads];
+        return;
+    }
+    [self holdReads];
+    _drainScheduled = YES;
+    constexpr auto interval = 25 * NSEC_PER_MSEC;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, interval), _worker, ^{
+      self->_drainScheduled = NO;
+      [self drainEvents];
+    });
+}
+
+- (void)holdReads {
+    if (_readsHeld) return;
+    _readsHeld = YES;
+    if (_request) {
+        [_request suspend];
+        [_heldReads addObject:_request];
+    }
+    if (_probe) {
+        [_probe suspend];
+        [_heldReads addObject:_probe];
+    }
+    for (SDMRangeRequest* request in _rangeRequests.objectEnumerator) {
+        [request.task suspend];
+        [_heldReads addObject:request.task];
+    }
+}
+
+- (void)resumeReads {
+    if (!_readsHeld) return;
+    _readsHeld = NO;
+    for (NSURLSessionTask* task in _heldReads) [task resume];
+    [_heldReads removeAllObjects];
+}
+
+- (void)writeEvent:(SDMTransferEvent*)event count:(NSUInteger)count {
+    const auto start = DownloadTask::Clock::now();
+    SDMRangeRequest* request = _rangeRequests[@(event.task.taskIdentifier)];
+    const auto range = request ? _segments->remaining(request.lease) : std::nullopt;
+    const auto offset = range ? range->begin : _task.progress(start).received;
+    auto bytes = count;
+    if (range && bytes > range->end - offset && range->end < request.original.end) {
+        bytes = static_cast<NSUInteger>(range->end - offset);
+    }
+    if ((request && (!request.accepted || !range || bytes > range->end - offset)) ||
+        !_task.canWrite(_generation, bytes)) {
+        [self finishWithFailure:@"服务器返回的数据超出请求范围。" retryable:NO after:0];
+        return;
+    }
+    const auto* input = static_cast<const std::byte*>(event.data.bytes) + event.consumed - count;
+    if (const auto error = _file.write(input, bytes, offset)) {
+        [self finishWithFailure:[self fileError:error action:@"写入下载文件"] retryable:NO after:0];
+        return;
+    }
+    const auto now = DownloadTask::Clock::now();
+    if (now - start >= std::chrono::milliseconds(50)) {
+        _congestedUntil = now + std::chrono::seconds(2);
+        _diskPauseUntil = now + std::chrono::milliseconds(25);
+    }
+    _task.recordWrite(_generation, bytes, now);
+    if (request && bytes) _segments->record(request.lease, bytes, now);
+    constexpr auto checkpointPeriod = std::chrono::seconds(2);
+    constexpr std::uint64_t checkpointChunk = 8 * 1024 * 1024;
+    if (_checkpointURL && (now - _lastCheckpoint >= checkpointPeriod ||
+                           _task.progress(now).received - _checkpointBytes >= checkpointChunk)) {
+        if (![self saveCheckpointForPublication:NO]) {
+            [self finishWithFailure:@"无法保存下载进度。请检查可用磁盘空间及权限。" retryable:NO after:0];
+            return;
+        }
+        const auto flushed = DownloadTask::Clock::now();
+        if (flushed - now >= std::chrono::milliseconds(50)) {
+            _congestedUntil = flushed + std::chrono::seconds(2);
+            _diskPauseUntil = flushed + std::chrono::milliseconds(25);
+        }
+    }
+    if (range && offset + bytes == range->end && range->end < request.original.end) {
+        [request.task cancel];
+        [self finishRequest:request.task error:nil];
+    }
+}
+
+- (void)finishRequest:(NSURLSessionTask*)task error:(NSError*)error {
+    if (error) {
+        NSString* detail = [NSString stringWithFormat:@"连接失败（%@）。请检查网络和链接后重试。", error.localizedDescription];
+        [self finishWithFailure:detail retryable:[self isTransientNetworkError:error] after:0];
+        return;
+    }
+    SDMRangeRequest* request = _rangeRequests[@(task.taskIdentifier)];
+    if (request) {
+        const auto range = _segments->remaining(request.lease);
+        if (!request.accepted || !range || range->begin != range->end) {
+            [self finishWithFailure:@"收到的分段长度与服务器声明不一致。" retryable:YES after:0];
+            return;
+        }
+        _segments->release(request.lease);
+        [_rangeRequests removeObjectForKey:@(task.taskIdentifier)];
+        [_heldReads removeObject:task];
+        if (!_task.canComplete(_generation) || _rangeRequests.count) {
+            [self balanceSegments];
+            return;
+        }
+    }
+    [self publishDownload];
+}
+
+- (void)publishDownload {
+    if (!_task.canComplete(_generation)) {
+        [self finishWithFailure:@"收到的文件长度与服务器声明不一致。请重新下载。" retryable:YES after:0];
+        return;
+    }
+    if (_expectedSHA256.length) {
+        _task.beginVerification(_generation);
+        [self notifyObserverWithDetail:nil];
+        const auto length = _task.progress(DownloadTask::Clock::now()).received;
+        if (const auto hashError = _file.verifySHA256(_expectedSHA256.UTF8String, length)) {
+            if (hashError == std::errc::illegal_byte_sequence) {
+                [self clearCheckpoint];
+                _file.discard();
+                _fileOpen = NO;
+                _generation = _task.start();
+                [self finishWithFailure:@"SHA-256 不匹配。请核对来源和校验值后重新下载。" retryable:NO after:0];
+            } else {
+                [self finishWithFailure:[self fileError:hashError action:@"校验下载文件"] retryable:NO after:0];
+            }
+            return;
+        }
+    }
+    if (![self saveCheckpointForPublication:YES]) {
+        [self finishWithFailure:@"无法保存下载完成记录。" retryable:NO after:0];
+        return;
+    }
+    if (const auto publishError = _file.publish()) {
+        [self finishWithFailure:[self fileError:publishError action:@"保存下载文件"] retryable:NO after:0];
+        return;
+    }
+    _task.complete(_generation);
+    _file.discard();
+    _fileOpen = NO;
+    [self endSessionCancelling:NO];
+    [self notifyObserverWithDetail:nil];
+}
+
+- (void)URLSession:(NSURLSession*)session
+                     task:(NSURLSessionTask*)task
+      didReceiveChallenge:(NSURLAuthenticationChallenge*)challenge
+        completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential*))completionHandler {
+    NSURLProtectionSpace* space = challenge.protectionSpace;
+    if (_settings.proxyMode >= SDMProxyHTTP && space.isProxy && _settings.proxyUser.length &&
+        [space.host caseInsensitiveCompare:_settings.proxyHost] == NSOrderedSame &&
+        space.port == static_cast<NSInteger>(_settings.proxyPort) && !challenge.previousFailureCount) {
+        NSURLCredential* credential = [NSURLCredential credentialWithUser:_settings.proxyUser
+                                                                  password:_settings.proxyPassword
+                                                               persistence:NSURLCredentialPersistenceNone];
+        completionHandler(NSURLSessionAuthChallengeUseCredential, credential);
+    } else {
+        completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
     }
 }
 
@@ -498,7 +917,7 @@ using swiftdm::DownloadTask;
     willPerformHTTPRedirection:(NSHTTPURLResponse*)response
                newRequest:(NSURLRequest*)request
         completionHandler:(void (^)(NSURLRequest*))completionHandler {
-    if (task != _request || !_task.isActive(_generation)) {
+    if (![self knowsRequest:task] || !_task.isActive(_generation)) {
         completionHandler(nil);
         return;
     }
@@ -516,15 +935,44 @@ using swiftdm::DownloadTask;
                dataTask:(NSURLSessionDataTask*)dataTask
      didReceiveResponse:(NSURLResponse*)response
       completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
-    if (dataTask != _request || !_task.isActive(_generation)) {
+    if (![self knowsRequest:dataTask] || !_task.isActive(_generation)) {
         completionHandler(NSURLSessionResponseCancel);
         return;
     }
     NSHTTPURLResponse* http = [response isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse*)response : nil;
     const NSInteger status = http.statusCode;
+    if (dataTask == _probe) {
+        _rangeVerified = status == 206 && [self validatePartialResponse:http offset:0 end:1].has_value();
+        _sequentialOnly = !_rangeVerified;
+        [_heldReads removeObject:_probe];
+        _probe = nil;
+        completionHandler(NSURLSessionResponseCancel);
+        [self balanceSegments];
+        return;
+    }
+    SDMRangeRequest* range = _rangeRequests[@(dataTask.taskIdentifier)];
+    if (range) {
+        const auto total = status == 206
+            ? [self validatePartialResponse:http offset:range.original.begin end:range.original.end] : std::nullopt;
+        if (!total) {
+            completionHandler(NSURLSessionResponseCancel);
+            if (status == 429 || status == 503) {
+                [self finishWithFailure:@"服务器暂时限制下载请求。" retryable:YES after:[self retryDelayForResponse:http]];
+            } else {
+                [self restartSequentialDownload];
+            }
+            return;
+        }
+        range.accepted = YES;
+        if (_task.progress(DownloadTask::Clock::now()).state == swiftdm::DownloadState::Connecting) {
+            _task.acceptResponse(_generation, total, DownloadTask::Clock::now());
+        }
+        completionHandler(NSURLSessionResponseAllow);
+        return;
+    }
     std::optional<std::uint64_t> total;
     if (_requestOffset && status == 206) {
-        total = [self validatePartialResponse:http];
+        total = [self validatePartialResponse:http offset:_requestOffset end:std::nullopt];
     }
     if (_requestOffset && (status == 416 || (status == 206 && !total))) {
         completionHandler(NSURLSessionResponseCancel);
@@ -565,71 +1013,37 @@ using swiftdm::DownloadTask;
 }
 
 - (void)URLSession:(NSURLSession*)session dataTask:(NSURLSessionDataTask*)dataTask didReceiveData:(NSData*)data {
-    if (dataTask != _request || !_task.isActive(_generation)) {
+    if (![self knowsRequest:dataTask] || !_task.isActive(_generation) || !data.length) {
         return;
     }
-    const auto now = DownloadTask::Clock::now();
-    const auto offset = _task.progress(now).received;
-    if (!_task.canWrite(_generation, data.length)) {
-        [self finishWithFailure:@"服务器返回的数据超过声明的文件大小。请检查链接后重试。" retryable:NO after:0];
+    constexpr NSUInteger bufferLimit = 4 * 1024 * 1024;
+    if (data.length > bufferLimit - _pendingBytes) {
+        [self finishWithFailure:@"接收缓冲区已满。请降低下载并发数后重试。" retryable:YES after:0];
         return;
     }
-    if (const auto error = _file.write(data.bytes, data.length, offset)) {
-        [self finishWithFailure:[self fileError:error action:@"写入下载文件"] retryable:NO after:0];
-        return;
-    }
-    _task.recordWrite(_generation, data.length, now);
-    constexpr auto checkpointPeriod = std::chrono::seconds(2);
-    constexpr std::uint64_t checkpointChunk = 8 * 1024 * 1024;
-    if (_checkpointURL && (now - _lastCheckpoint >= checkpointPeriod || offset + data.length - _checkpointBytes >= checkpointChunk) &&
-        ![self saveCheckpointForPublication:NO]) {
-        [self finishWithFailure:@"无法保存下载进度。请检查可用磁盘空间及权限。" retryable:NO after:0];
-    }
+    SDMTransferEvent* event = [[SDMTransferEvent alloc] init];
+    event.task = dataTask;
+    event.data = data;
+    _pendingBytes += data.length;
+    [_events addObject:event];
+    [self drainEvents];
 }
 
 - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task didCompleteWithError:(NSError*)error {
-    if (task != _request || !_task.isActive(_generation)) {
+    if (![self knowsRequest:task] || !_task.isActive(_generation)) {
         return;
     }
-    if (error) {
-        NSString* detail = [NSString stringWithFormat:@"连接失败（%@）。请检查网络和链接后重试。", error.localizedDescription];
-        [self finishWithFailure:detail retryable:[self isTransientNetworkError:error] after:0];
+    if (task == _probe) {
+        [_heldReads removeObject:_probe];
+        _probe = nil;
+        _sequentialOnly = YES;
         return;
     }
-    if (!_task.canComplete(_generation)) {
-        [self finishWithFailure:@"收到的文件长度与服务器声明不一致。请重新下载。" retryable:YES after:0];
-        return;
-    }
-    if (_expectedSHA256.length) {
-        _task.beginVerification(_generation);
-        [self notifyObserverWithDetail:nil];
-        const auto length = _task.progress(DownloadTask::Clock::now()).received;
-        if (const auto hashError = _file.verifySHA256(_expectedSHA256.UTF8String, length)) {
-            if (hashError == std::errc::illegal_byte_sequence) {
-                [self clearCheckpoint];
-                _file.discard();
-                _fileOpen = NO;
-                _generation = _task.start();
-                [self finishWithFailure:@"SHA-256 不匹配。请核对来源和校验值后重新下载。" retryable:NO after:0];
-            } else {
-                [self finishWithFailure:[self fileError:hashError action:@"校验下载文件"] retryable:NO after:0];
-            }
-            return;
-        }
-    }
-    if (![self saveCheckpointForPublication:YES]) {
-        [self finishWithFailure:@"无法保存下载完成记录。" retryable:NO after:0];
-        return;
-    }
-    if (const auto publishError = _file.publish()) {
-        [self finishWithFailure:[self fileError:publishError action:@"保存下载文件"] retryable:NO after:0];
-        return;
-    }
-    _task.complete(_generation);
-    _file.discard();
-    _fileOpen = NO;
-    [self endSessionCancelling:NO];
-    [self notifyObserverWithDetail:nil];
+    SDMTransferEvent* event = [[SDMTransferEvent alloc] init];
+    event.task = task;
+    event.error = error;
+    [_events addObject:event];
+    [self drainEvents];
 }
 
 @end

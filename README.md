@@ -19,7 +19,7 @@ checksum, and reveal completed files in Finder.
 
 - [x] macOS app with HTTP and HTTPS downloads, progress, cancellation, and DMG packaging
 - [x] Download queue, pause and resume, and recovery after a restart
-- [ ] Adaptive segmentation and bandwidth limits
+- [x] Adaptive segmentation and bandwidth limits
 - [ ] Windows and Linux versions built on the same download engine
 - [ ] Optional browser extensions and media downloads
 
@@ -40,11 +40,22 @@ ctest --test-dir build/mac-debug -C Debug --output-on-failure
 open build/mac-debug/bin/Debug/SwiftDM.app
 ```
 
-Press ⌘N to enter a link, then choose where to save it. Settings controls the
-default save folder, the number of simultaneous downloads, and automatic retries.
-If the server changes the file or lacks a strong ETag, continuing starts from
-the beginning. For source-level debugging, quit the running app and use the
-executable inside the Debug bundle:
+Press ⌘N, enter a link, and start the download. The app uses the default download
+directory in Settings and adds a number to the filename when the destination is
+already in use. Settings also offers single, fixed, and adaptive download modes,
+a per-file connection limit, global and default per-task bandwidth limits, and
+HTTP CONNECT or SOCKS5 proxy settings.
+The Download menu can override a task's limit or replace a paused or failed
+task's URL. A new URL can reuse old bytes on the same origin when the response
+validator matches and an expected SHA-256 can verify the final file.
+
+The adaptive scheduler uses a range probe, then assigns non-overlapping file
+ranges. When a request finishes, it can take the tail of a slower request.
+Checkpoints retain the byte ranges that were flushed to disk. An unverified
+file version falls back to a fresh sequential download.
+
+For source-level debugging, quit the running app and use the executable inside
+the Debug bundle.
 
 ```sh
 lldb build/mac-debug/bin/Debug/SwiftDM.app/Contents/MacOS/SwiftDM
@@ -83,6 +94,30 @@ the tests in a build configured for the target machine.
 
 Set `-DCMAKE_OSX_DEPLOYMENT_TARGET=<version>` when configuring a build for an
 earlier macOS release. Verify the resulting app on that release.
+
+## macOS transfer benchmark
+
+Run `ctest --test-dir build/mac-release -V` to reproduce the benchmark. The
+loopback HTTP/1.1 server delivers the same 6 MiB file in each mode. It throttles
+the first request and serves subsequent ranges faster. The test checks the
+SHA-256 result for each run and separately checks that an idle request takes
+part of the slow request's remaining range.
+
+| Mode | Elapsed on Apple silicon | HTTP requests | TCP connections |
+| --- | ---: | ---: | ---: |
+| Single | 5.65 s | 1 | 1 |
+| Fixed, four requests | 0.76 s | 8 | 8 |
+| Adaptive, up to eight requests | 2.09 s | 5 | 5 |
+
+The numbers are from one run on macOS 27.2.1. The request and TCP counts are
+totals across the run, including the range probe. With one shared server cap of
+1 MiB/s, adaptive downloaded the same file in 6.16 s.
+
+The integration tests also exercise global and per-task bandwidth caps,
+proxy authentication, interrupted transfers, and a sparse transfer resumed
+beyond 4 GiB. The scheduler test verifies that disk congestion lowers the
+parallelism target. The app uses size-optimized Release code and a compact
+multi-resolution application icon.
 
 ## License
 

@@ -1,6 +1,7 @@
 #import "AppController.h"
 
 #import "DownloadQueue.h"
+#import "DownloadSettingsPanel.h"
 #import "DownloadTransfer.h"
 
 #include <algorithm>
@@ -10,6 +11,39 @@
 
 using swiftdm::DownloadProgress;
 using swiftdm::DownloadState;
+
+@interface SDMToolbarButtonCell : NSButtonCell
+@end
+
+@implementation SDMToolbarButtonCell
+
+- (void)drawInteriorWithFrame:(NSRect)frame inView:(NSView*)controlView {
+    constexpr CGFloat iconSize = 24;
+    constexpr CGFloat spacing = 6;
+    // AppKit paints the title above the visual center of its line box.
+    constexpr CGFloat visualCenterOffset = 3.5;
+    NSImage* symbol = self.image;
+    NSAttributedString* title = self.attributedTitle;
+    const CGFloat titleHeight = std::ceil(title.size.height);
+    const CGFloat iconSpace = symbol ? iconSize + spacing : 0;
+    const BOOL flipped = controlView.isFlipped;
+    const CGFloat visualCenter = NSMidY(frame) + (flipped ? visualCenterOffset : -visualCenterOffset);
+    const CGFloat titleY = visualCenter - titleHeight / 2 + (flipped ? iconSpace : -iconSpace) / 2;
+
+    if (symbol) {
+        const NSSize naturalSize = symbol.size;
+        const CGFloat scale = iconSize / std::max(naturalSize.width, naturalSize.height);
+        const CGFloat width = naturalSize.width * scale;
+        const CGFloat height = naturalSize.height * scale;
+        const CGFloat iconY = titleY + (flipped ? -spacing - iconSize / 2 : titleHeight + spacing + iconSize / 2);
+        [self drawImage:symbol
+                 withFrame:NSMakeRect(NSMidX(frame) - width / 2, iconY - height / 2, width, height)
+                    inView:controlView];
+    }
+    [self drawTitle:title withFrame:NSMakeRect(NSMinX(frame), titleY, NSWidth(frame), titleHeight) inView:controlView];
+}
+
+@end
 
 @interface SDMProgressCell : NSTableCellView
 - (instancetype)initWithFrame:(NSRect)frame;
@@ -67,13 +101,13 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
 };
 
 @interface SDMAppController () <NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate,
-                              NSUserInterfaceValidations, NSTextFieldDelegate, NSOpenSavePanelDelegate>
+                              NSUserInterfaceValidations, NSTextFieldDelegate>
 
 - (NSString*)applicationDisplayName;
 - (void)createMainMenu;
 - (void)createWindow;
 - (NSView*)createToolbar;
-- (NSButton*)toolbarButton:(NSString*)title icon:(NSString*)icon action:(SEL)action hint:(NSString*)hint;
+- (NSButton*)toolbarButton:(NSString*)title symbol:(NSString*)symbol action:(SEL)action hint:(NSString*)hint;
 - (NSView*)createSidebar;
 - (NSScrollView*)createTable;
 - (void)selectFilter:(NSButton*)sender;
@@ -86,8 +120,7 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
 - (void)promptForURL:(NSString*)initialText;
 - (NSURL*)enteredURL;
 - (NSString*)enteredHash;
-- (void)chooseDestinationForURL:(NSURL*)url hash:(NSString*)hash;
-- (NSString*)suggestedFilenameForURL:(NSURL*)url;
+- (void)enqueueDownloadForURL:(NSURL*)url hash:(NSString*)hash;
 - (void)pauseDownload:(id)sender;
 - (void)resumeDownload:(id)sender;
 - (void)cancelDownload:(id)sender;
@@ -95,7 +128,9 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
 - (void)showInFinder:(id)sender;
 - (void)openFile:(id)sender;
 - (void)showSettings:(id)sender;
-- (void)chooseSettingsDirectory:(id)sender;
+- (void)replaceDownloadURL:(id)sender;
+- (void)setDownloadLimit:(id)sender;
+- (void)showCompletionIfAvailable;
 - (void)showAbout:(id)sender;
 - (void)quit:(id)sender;
 - (void)showError:(NSString*)message;
@@ -118,9 +153,8 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
     NSTextField* _urlField;
     NSTextField* _hashField;
     NSButton* _continueButton;
-    NSAlert* _settingsAlert;
-    NSTextField* _settingsPath;
-    NSURL* _settingsDirectory;
+    SDMDownloadSettingsPanel* _settingsPanel;
+    NSMutableArray<SDMDownloadItem*>* _completedDownloads;
     SDMDownloadQueue* _queue;
     NSArray<SDMDownloadItem*>* _rows;
     NSDateFormatter* _attemptFormatter;
@@ -151,6 +185,8 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
     [downloads addItemWithTitle:@"暂停" action:@selector(pauseDownload:) keyEquivalent:@""].target = self;
     [downloads addItemWithTitle:@"继续或重试" action:@selector(resumeDownload:) keyEquivalent:@""].target = self;
     [downloads addItemWithTitle:@"取消…" action:@selector(cancelDownload:) keyEquivalent:@""].target = self;
+    [downloads addItemWithTitle:@"更新下载链接…" action:@selector(replaceDownloadURL:) keyEquivalent:@""].target = self;
+    [downloads addItemWithTitle:@"单任务限速…" action:@selector(setDownloadLimit:) keyEquivalent:@""].target = self;
     [downloads addItem:NSMenuItem.separatorItem];
     [downloads addItemWithTitle:@"打开文件" action:@selector(openFile:) keyEquivalent:@""].target = self;
     [downloads addItemWithTitle:@"打开目录" action:@selector(showInFinder:) keyEquivalent:@""].target = self;
@@ -211,7 +247,7 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
         [toolbar.topAnchor constraintEqualToAnchor:content.topAnchor constant:5],
         [toolbar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
         [toolbar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
-        [toolbar.heightAnchor constraintEqualToConstant:68],
+        [toolbar.heightAnchor constraintEqualToConstant:60],
         [toolbarLine.topAnchor constraintEqualToAnchor:toolbar.bottomAnchor constant:5],
         [toolbarLine.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
         [toolbarLine.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
@@ -243,19 +279,20 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
 }
 
 - (NSView*)createToolbar {
-    NSButton* browser = [self toolbarButton:@"浏览器" icon:@"browser" action:nil hint:@"浏览器接管将在后续版本提供"];
+    NSButton* browser = [self toolbarButton:@"浏览器" symbol:@"globe" action:nil hint:@"浏览器接管将在后续版本提供"];
     browser.enabled = NO;
     _toolbarButtons = @[
-        [self toolbarButton:@"新建下载" icon:@"new-download" action:@selector(newDownload:) hint:@"新建下载（⌘N）"],
-        [self toolbarButton:@"暂停" icon:@"pause" action:@selector(pauseDownload:) hint:@"暂停所选下载"],
-        [self toolbarButton:@"继续" icon:@"resume" action:@selector(resumeDownload:) hint:@"继续或重试所选下载"],
-        [self toolbarButton:@"取消" icon:@"cancel" action:@selector(cancelDownload:) hint:@"取消所选下载"],
-        [self toolbarButton:@"打开目录" icon:@"open-folder" action:@selector(showInFinder:) hint:@"在 Finder 中显示保存位置"],
-        [self toolbarButton:@"移除记录" icon:@"remove-record" action:@selector(removeRecord:) hint:@"移除所选下载记录"],
-        [self toolbarButton:@"设置" icon:@"settings" action:@selector(showSettings:) hint:@"下载设置（⌘,）"],
+        [self toolbarButton:@"新建下载" symbol:@"link.badge.plus" action:@selector(newDownload:) hint:@"新建下载（⌘N）"],
+        [self toolbarButton:@"暂停" symbol:@"pause" action:@selector(pauseDownload:) hint:@"暂停所选下载"],
+        [self toolbarButton:@"继续" symbol:@"play" action:@selector(resumeDownload:) hint:@"继续或重试所选下载"],
+        [self toolbarButton:@"取消" symbol:@"stop" action:@selector(cancelDownload:) hint:@"取消所选下载"],
+        [self toolbarButton:@"打开目录" symbol:@"folder" action:@selector(showInFinder:) hint:@"在 Finder 中显示保存位置"],
+        [self toolbarButton:@"移除记录" symbol:@"text.badge.minus" action:@selector(removeRecord:) hint:@"移除所选下载记录"],
+        [self toolbarButton:@"设置" symbol:@"gearshape" action:@selector(showSettings:) hint:@"下载设置（⌘,）"],
         browser,
-        [self toolbarButton:@"关于" icon:@"about" action:@selector(showAbout:) hint:@"关于 Swift Download Manager"],
-        [self toolbarButton:@"完全退出" icon:@"quit" action:@selector(quit:) hint:@"关闭 Swift Download Manager（⌘Q）"],
+        [self toolbarButton:@"关于" symbol:@"info.circle" action:@selector(showAbout:) hint:@"关于 Swift Download Manager"],
+        [self toolbarButton:@"完全退出" symbol:@"rectangle.portrait.and.arrow.right"
+                     action:@selector(quit:) hint:@"关闭 Swift Download Manager（⌘Q）"],
     ];
     NSMutableArray<NSView*>* views = [_toolbarButtons mutableCopy];
     NSView* gap = [[NSView alloc] init];
@@ -271,15 +308,34 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
     return toolbar;
 }
 
-- (NSButton*)toolbarButton:(NSString*)title icon:(NSString*)icon action:(SEL)action hint:(NSString*)hint {
-    NSButton* button = [NSButton buttonWithTitle:title target:action ? self : nil action:action];
-    NSURL* artwork = [NSBundle.mainBundle URLForResource:icon withExtension:@"png" subdirectory:@"Toolbar"];
-    if (artwork) {
-        NSImage* image = [[NSImage alloc] initWithContentsOfURL:artwork];
-        image.size = NSMakeSize(34, 34);
+- (NSButton*)toolbarButton:(NSString*)title symbol:(NSString*)symbol action:(SEL)action hint:(NSString*)hint {
+    NSButton* button = [[NSButton alloc] initWithFrame:NSZeroRect];
+    button.cell = [[SDMToolbarButtonCell alloc] initTextCell:title];
+    [button setButtonType:NSButtonTypeMomentaryPushIn];
+    button.target = action ? self : nil;
+    button.action = action;
+    if (@available(macOS 11.0, *)) {
+        NSImage* image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:title];
+        if (!image) {
+            NSDictionary<NSString*, NSString*>* alternates = @{
+                @"link.badge.plus": @"link",
+                @"text.badge.minus": @"minus.circle",
+                @"rectangle.portrait.and.arrow.right": @"escape",
+            };
+            NSString* alternate = alternates[symbol];
+            if (alternate) {
+                image = [NSImage imageWithSystemSymbolName:alternate accessibilityDescription:title];
+            }
+        }
+        image = [image imageWithSymbolConfiguration:
+            [NSImageSymbolConfiguration configurationWithPointSize:23
+                                                           weight:NSFontWeightRegular
+                                                            scale:NSImageSymbolScaleMedium]];
+        [image setTemplate:YES];
         button.image = image;
     }
     button.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    button.alignment = NSTextAlignmentCenter;
     button.imagePosition = NSImageAbove;
     button.imageScaling = NSImageScaleProportionallyDown;
     button.bordered = NO;
@@ -464,7 +520,7 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
     [_window makeKeyAndOrderFront:nil];
     NSAlert* alert = [[NSAlert alloc] init];
     alert.messageText = @"新建下载";
-    _continueButton = [alert addButtonWithTitle:@"选择保存位置…"];
+    _continueButton = [alert addButtonWithTitle:@"开始下载"];
     [alert addButtonWithTitle:@"取消"];
     NSView* fields = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 398, 108)];
     NSTextField* urlLabel = [NSTextField labelWithString:@"下载链接"];
@@ -496,7 +552,7 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
       self->_hashField = nil;
       self->_continueButton = nil;
       if (response == NSAlertFirstButtonReturn && url && hash) {
-          [self chooseDestinationForURL:url hash:hash.length ? hash : nil];
+          [self enqueueDownloadForURL:url hash:hash.length ? hash : nil];
       }
     }];
 }
@@ -516,58 +572,19 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
     return hash.lowercaseString;
 }
 
-- (void)chooseDestinationForURL:(NSURL*)url hash:(NSString*)hash {
-    NSSavePanel* panel = [NSSavePanel savePanel];
-    panel.delegate = self;
-    panel.title = @"选择保存位置";
-    panel.prompt = @"下载";
-    panel.nameFieldStringValue = [self suggestedFilenameForURL:url];
-    panel.directoryURL = _queue.saveDirectory;
-    panel.canCreateDirectories = YES;
-    [panel beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
-      if (response != NSModalResponseOK || !panel.URL) {
-          return;
-      }
-      SDMDownloadItem* item = [self->_queue addSource:url destination:panel.URL expectedSHA256:hash];
-      if (!item) {
-          [self showError:self->_queue.lastError ?: @"无法新建下载。"];
-          return;
-      }
-      if (self->_filter == SDMFilterComplete) {
-          self->_filter = SDMFilterAll;
-      }
-      [self reloadRowsSelecting:item];
-      if (self->_table.selectedRow >= 0) {
-          [self->_table scrollRowToVisible:self->_table.selectedRow];
-      }
-    }];
-}
-
-- (NSString*)suggestedFilenameForURL:(NSURL*)url {
-    NSString* path = url.path;
-    if (path.length == 0 || [path hasSuffix:@"/"]) {
-        return @"download";
+- (void)enqueueDownloadForURL:(NSURL*)url hash:(NSString*)hash {
+    SDMDownloadItem* item = [_queue addSource:url expectedSHA256:hash];
+    if (!item) {
+        [self showError:_queue.lastError ?: @"无法新建下载。"];
+        return;
     }
-    NSMutableCharacterSet* invalid = [NSCharacterSet.controlCharacterSet mutableCopy];
-    [invalid addCharactersInString:@"/:\\"];
-    NSString* name = [[url.lastPathComponent componentsSeparatedByCharactersInSet:invalid] componentsJoinedByString:@"_"];
-    name = [name stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@". "]];
-    constexpr auto suggestedNameLimit = 180;
-    if ([name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > suggestedNameLimit) {
-        NSMutableString* shortened = [NSMutableString string];
-        [name enumerateSubstringsInRange:NSMakeRange(0, name.length)
-                                options:NSStringEnumerationByComposedCharacterSequences
-                             usingBlock:^(NSString* part, NSRange range, NSRange enclosing, BOOL* stop) {
-                               if ([shortened lengthOfBytesUsingEncoding:NSUTF8StringEncoding] +
-                                       [part lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > suggestedNameLimit) {
-                                   *stop = YES;
-                               } else {
-                                   [shortened appendString:part];
-                               }
-                             }];
-        name = shortened;
+    if (_filter == SDMFilterComplete) {
+        _filter = SDMFilterAll;
     }
-    return name.length > 0 ? name : @"download";
+    [self reloadRowsSelecting:item];
+    if (_table.selectedRow >= 0) {
+        [_table scrollRowToVisible:_table.selectedRow];
+    }
 }
 
 - (void)pauseDownload:(id)sender {
@@ -640,71 +657,74 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
 }
 
 - (void)showSettings:(id)sender {
-    if (_window.attachedSheet || _waitingToQuit) {
-        return;
-    }
-    _settingsAlert = [[NSAlert alloc] init];
-    _settingsAlert.messageText = @"下载设置";
-    [_settingsAlert addButtonWithTitle:@"保存"];
-    [_settingsAlert addButtonWithTitle:@"取消"];
-    _settingsDirectory = _queue.saveDirectory;
-    NSView* fields = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 390, 101)];
-    NSTextField* directoryLabel = [NSTextField labelWithString:@"默认保存目录"];
-    directoryLabel.frame = NSMakeRect(0, 79, 380, 18);
-    [fields addSubview:directoryLabel];
-    _settingsPath = [NSTextField labelWithString:_settingsDirectory.path];
-    _settingsPath.frame = NSMakeRect(0, 56, 306, 18);
-    _settingsPath.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    _settingsPath.toolTip = _settingsDirectory.path;
-    [fields addSubview:_settingsPath];
-    NSButton* choose = [NSButton buttonWithTitle:@"选取…" target:self action:@selector(chooseSettingsDirectory:)];
-    choose.frame = NSMakeRect(309, 51, 80, 28);
-    [fields addSubview:choose];
+    if (_window.attachedSheet || _waitingToQuit) return;
+    _settingsPanel = [[SDMDownloadSettingsPanel alloc] initWithQueue:_queue];
+    [_settingsPanel presentForWindow:_window];
+}
 
-    NSArray<NSString*>* labels = @[ @"同时下载任务", @"自动重试次数" ];
-    NSMutableArray<NSPopUpButton*>* choices = [NSMutableArray array];
-    for (NSUInteger row = 0; row < labels.count; ++row) {
-        CGFloat y = 27 - 27 * row;
-        NSTextField* label = [NSTextField labelWithString:labels[row]];
-        label.frame = NSMakeRect(0, y + 2, 145, 18);
-        [fields addSubview:label];
-        NSPopUpButton* choice = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(146, y, 85, 24) pullsDown:NO];
-        [choice setAccessibilityLabel:labels[row]];
-        NSUInteger begin = row == 0 ? 1 : 0;
-        NSUInteger end = row == 0 ? 8 : 5;
-        for (NSUInteger value = begin; value <= end; ++value) {
-            [choice addItemWithTitle:[NSString stringWithFormat:@"%lu", value]];
-        }
-        [choice selectItemAtIndex:row == 0 ? _queue.parallelDownloads - 1 : _queue.automaticRetries];
-        [choices addObject:choice];
-        [fields addSubview:choice];
-    }
-
-    _settingsAlert.accessoryView = fields;
-    [_settingsAlert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
-      if (response == NSAlertFirstButtonReturn) {
-          [self->_queue applySaveDirectory:self->_settingsDirectory
-                         parallelDownloads:choices[0].indexOfSelectedItem + 1
-                                   retries:choices[1].indexOfSelectedItem];
+- (void)replaceDownloadURL:(id)sender {
+    SDMDownloadItem* item = [self selectedItem];
+    if (!item.canResume || _window.attachedSheet) return;
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.messageText = @"更新下载链接";
+    alert.informativeText = item.expectedSHA256.length
+        ? @"继续使用原来的 SHA-256 校验值核对下载结果。"
+        : @"如果新链接指向不同地址，会从头下载。";
+    NSTextField* field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 405, 24)];
+    field.stringValue = item.source.absoluteString;
+    [field setAccessibilityLabel:@"新的下载链接"];
+    alert.accessoryView = field;
+    alert.window.initialFirstResponder = field;
+    [alert addButtonWithTitle:@"更新并继续"];
+    [alert addButtonWithTitle:@"取消"];
+    [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
+      if (response != NSAlertFirstButtonReturn) return;
+      NSString* value = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+      NSURL* url = [NSURL URLWithString:value];
+      if (![self->_queue replaceSource:url forItem:item]) {
+          [self showError:@"请填写有效的 HTTP 或 HTTPS 链接，并确认下载记录可写。"];
       }
-      self->_settingsDirectory = nil;
-      self->_settingsAlert = nil;
-      self->_settingsPath = nil;
     }];
 }
 
-- (void)chooseSettingsDirectory:(id)sender {
-    NSOpenPanel* panel = [NSOpenPanel openPanel];
-    panel.canChooseDirectories = YES;
-    panel.canChooseFiles = NO;
-    panel.canCreateDirectories = YES;
-    panel.directoryURL = _settingsDirectory;
-    panel.prompt = @"选取";
-    [panel beginSheetModalForWindow:_settingsAlert.window completionHandler:^(NSModalResponse response) {
-      if (response == NSModalResponseOK && panel.URL) {
-          self->_settingsDirectory = panel.URL;
-          self->_settingsPath.stringValue = panel.URL.path;
-          self->_settingsPath.toolTip = panel.URL.path;
+- (void)setDownloadLimit:(id)sender {
+    SDMDownloadItem* item = [self selectedItem];
+    if (!item || _window.attachedSheet || item.progress.state == DownloadState::Completed) return;
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.messageText = @"单任务限速";
+    alert.informativeText = @"单位为 KB/s。留空使用默认值，0 表示不限速。";
+    NSTextField* field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 205, 24)];
+    field.stringValue = item.rateLimit.stringValue ?: @"";
+    [field setAccessibilityLabel:@"单任务限速"];
+    alert.accessoryView = field;
+    alert.window.initialFirstResponder = field;
+    [alert addButtonWithTitle:@"保存"];
+    [alert addButtonWithTitle:@"取消"];
+    [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
+      if (response != NSAlertFirstButtonReturn) return;
+      NSString* value = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+      const BOOL digits = [value rangeOfCharacterFromSet:
+          [NSCharacterSet characterSetWithCharactersInString:@"0123456789"].invertedSet].location == NSNotFound;
+      if (!digits || value.length > 9 || value.integerValue > 10000000 ||
+          ![self->_queue setRateLimit:value.length ? @(value.integerValue) : nil forItem:item]) {
+          [self showError:@"请输入 0 到 10,000,000 之间的整数，或留空使用默认设置。"];
+      }
+    }];
+}
+
+- (void)showCompletionIfAvailable {
+    if (_window.attachedSheet || _waitingToQuit || !_completedDownloads.count) return;
+    SDMDownloadItem* item = _completedDownloads.firstObject;
+    [_completedDownloads removeObjectAtIndex:0];
+    [_window makeKeyAndOrderFront:nil];
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.messageText = @"下载完成";
+    alert.informativeText = item.destination.lastPathComponent;
+    [alert addButtonWithTitle:@"好"];
+    [alert addButtonWithTitle:@"在 Finder 中显示"];
+    [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
+      if (response == NSAlertSecondButtonReturn) {
+          [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[item.destination]];
       }
     }];
 }
@@ -800,6 +820,7 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
 
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
     _queue = [[SDMDownloadQueue alloc] init];
+    _completedDownloads = [NSMutableArray array];
     _attemptFormatter = [[NSDateFormatter alloc] init];
     _attemptFormatter.dateStyle = NSDateFormatterShortStyle;
     _attemptFormatter.timeStyle = NSDateFormatterShortStyle;
@@ -810,6 +831,13 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
       [controller queueChanged:item reload:reload];
     };
     [self reloadRowsSelecting:nil];
+    _queue.completionObserver = ^(SDMDownloadItem* item) {
+      SDMAppController* app = controller;
+      if (app) {
+          [app->_completedDownloads addObject:item];
+          [app showCompletionIfAvailable];
+      }
+    };
     [_window makeKeyAndOrderFront:nil];
 }
 
@@ -851,6 +879,12 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
     return NSTerminateLater;
 }
 
+- (void)windowDidEndSheet:(NSNotification*)notification {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self showCompletionIfAvailable];
+    });
+}
+
 - (void)windowDidDeminiaturize:(NSNotification*)notification {
     [self reloadRowsSelecting:[self selectedItem]];
 }
@@ -870,6 +904,12 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
     if (action == @selector(cancelDownload:)) {
         return item.canCancel;
     }
+    if (action == @selector(replaceDownloadURL:)) {
+        return item.canResume;
+    }
+    if (action == @selector(setDownloadLimit:)) {
+        return item && item.progress.state != DownloadState::Completed;
+    }
     if (action == @selector(removeRecord:)) {
         return item.canRemove;
     }
@@ -884,21 +924,6 @@ typedef NS_ENUM(NSInteger, SDMFilter) {
 
 - (void)controlTextDidChange:(NSNotification*)notification {
     _continueButton.enabled = [self enteredURL] != nil && [self enteredHash] != nil;
-}
-
-- (BOOL)panel:(id)sender validateURL:(NSURL*)url error:(NSError**)error {
-    BOOL exists = [NSFileManager.defaultManager fileExistsAtPath:url.path];
-    BOOL pending = [_queue containsPendingDestination:url];
-    if (exists || pending) {
-        if (error) {
-            NSString* message = exists ? @"此位置已有同名文件，请使用其他文件名。"
-                                       : @"已有下载任务使用此保存位置，请使用其他文件名。";
-            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteFileExistsError
-                                     userInfo:@{NSLocalizedDescriptionKey: message}];
-        }
-        return NO;
-    }
-    return YES;
 }
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView*)tableView {

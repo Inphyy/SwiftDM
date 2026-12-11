@@ -1,5 +1,9 @@
 find_library(SWIFTDM_APPKIT AppKit REQUIRED)
 find_library(SWIFTDM_FOUNDATION Foundation REQUIRED)
+find_library(SWIFTDM_CFNETWORK CFNetwork REQUIRED)
+find_library(SWIFTDM_NETWORK Network REQUIRED)
+find_library(SWIFTDM_SECURITY Security REQUIRED)
+find_library(SWIFTDM_SERVICE_MANAGEMENT ServiceManagement REQUIRED)
 
 file(GLOB_RECURSE swiftdm_transfer_sources LIST_DIRECTORIES false CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/transfer/*.cpp"
@@ -9,7 +13,9 @@ file(GLOB_RECURSE swiftdm_transfer_sources LIST_DIRECTORIES false CONFIGURE_DEPE
 )
 add_library(SwiftDMMacTransfer STATIC ${swiftdm_transfer_sources})
 target_include_directories(SwiftDMMacTransfer PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/transfer")
-target_link_libraries(SwiftDMMacTransfer PUBLIC SwiftDMCore "${SWIFTDM_FOUNDATION}")
+target_link_libraries(SwiftDMMacTransfer PUBLIC SwiftDMCore "${SWIFTDM_FOUNDATION}"
+    "${SWIFTDM_CFNETWORK}" "${SWIFTDM_NETWORK}" "${SWIFTDM_SECURITY}"
+)
 
 file(GLOB_RECURSE swiftdm_app_sources LIST_DIRECTORIES false CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/app/*.cpp"
@@ -17,15 +23,11 @@ file(GLOB_RECURSE swiftdm_app_sources LIST_DIRECTORIES false CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/app/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/app/*.hpp"
 )
-file(GLOB swiftdm_toolbar_assets LIST_DIRECTORIES false CONFIGURE_DEPENDS
-    "${PROJECT_SOURCE_DIR}/res/icons/*.png"
-)
-set_source_files_properties(${swiftdm_toolbar_assets} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/Toolbar")
 set(swiftdm_app_icon "${PROJECT_SOURCE_DIR}/res/app/SwiftDM.icns")
 get_filename_component(swiftdm_app_icon_name "${swiftdm_app_icon}" NAME)
 set_source_files_properties("${swiftdm_app_icon}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
-add_executable(SwiftDM MACOSX_BUNDLE ${swiftdm_app_sources} ${swiftdm_toolbar_assets} "${swiftdm_app_icon}")
-target_link_libraries(SwiftDM PRIVATE SwiftDMMacTransfer "${SWIFTDM_APPKIT}")
+add_executable(SwiftDM MACOSX_BUNDLE ${swiftdm_app_sources} "${swiftdm_app_icon}")
+target_link_libraries(SwiftDM PRIVATE SwiftDMMacTransfer "${SWIFTDM_APPKIT}" "${SWIFTDM_SERVICE_MANAGEMENT}")
 
 set(swiftdm_objcxx_sources ${swiftdm_transfer_sources} ${swiftdm_app_sources})
 list(FILTER swiftdm_objcxx_sources INCLUDE REGEX "\\.mm$")
@@ -59,13 +61,14 @@ elseif(NOT CMAKE_GENERATOR STREQUAL "Xcode" AND CMAKE_OBJCXX_COMPILER_ID STREQUA
     target_link_options(SwiftDM PRIVATE "$<$<CONFIG:Release>:LINKER:-object_path_lto,${swiftdm_lto_objects}>")
 endif()
 foreach(target IN ITEMS SwiftDMCore SwiftDMMacTransfer SwiftDM)
-    target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:-Os;-g>")
+    target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:-Oz;-g>")
     if(swiftdm_ipo_supported)
         set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
     endif()
 endforeach()
 target_link_options(SwiftDM PRIVATE "$<$<CONFIG:Release>:LINKER:-dead_strip>")
 add_custom_command(TARGET SwiftDM POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "$<TARGET_BUNDLE_DIR:SwiftDM>/Contents/Resources/Toolbar"
     COMMAND "${CMAKE_COMMAND}"
         "-Dbuild_config=$<CONFIG>"
         "-Dapp=$<TARGET_BUNDLE_DIR:SwiftDM>"
@@ -104,7 +107,7 @@ if(BUILD_TESTING)
         add_test(NAME "${test_name}"
             COMMAND "${Python3_EXECUTABLE}" "${script}" "$<TARGET_FILE:SwiftDMTransferTestDriver>"
         )
-        set_tests_properties("${test_name}" PROPERTIES TIMEOUT 45)
+        set_tests_properties("${test_name}" PROPERTIES TIMEOUT 90)
     endforeach()
 endif()
 
